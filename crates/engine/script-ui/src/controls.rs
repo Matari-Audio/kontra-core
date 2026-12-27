@@ -375,16 +375,48 @@ impl Store {
                     if px_flag != 0 {
                         self.keep(slot, n, px_flag, 0);
                     }
+                    self.set_grid_hidden(slot, n, look.hide, false);
+                } else if par == look.hide {
+                    if let Some(explicit) = cell_mut(&mut self.explicit_hide, slot, n) {
+                        *explicit = value;
+                    }
+                    self.sync_hide(slot, n, look.hide);
                 } else {
                     self.keep(slot, n, par, value);
-                    if par == look.pos_x && look.pos_x_px != 0 {
-                        self.keep(slot, n, look.pos_x_px, 1);
-                    } else if par == look.pos_y && look.pos_y_px != 0 {
-                        self.keep(slot, n, look.pos_y_px, 1);
+                    if par == look.pos_x {
+                        if look.pos_x_px != 0 {
+                            self.keep(slot, n, look.pos_x_px, 1);
+                        }
+                        self.set_grid_hidden(slot, n, look.hide, false);
+                    } else if par == look.pos_y {
+                        if look.pos_y_px != 0 {
+                            self.keep(slot, n, look.pos_y_px, 1);
+                        }
+                        self.set_grid_hidden(slot, n, look.hide, false);
                     }
                 }
             }
             None => {}
+        }
+    }
+
+    fn sync_hide(&mut self, slot: u8, n: usize, hide_par: i32) {
+        let explicit = cell(&self.explicit_hide, slot, n).copied().unwrap_or(0);
+        let grid = cell(&self.grid_hidden, slot, n).copied().unwrap_or(false);
+        let effective = if grid {
+            explicit | HIDE_WHOLE_CONTROL
+        } else {
+            explicit
+        };
+        self.keep(slot, n, hide_par, effective);
+    }
+
+    fn set_grid_hidden(&mut self, slot: u8, n: usize, hide_par: i32, hidden: bool) {
+        if let Some(flag) = cell_mut(&mut self.grid_hidden, slot, n)
+            && *flag != hidden
+        {
+            *flag = hidden;
+            self.sync_hide(slot, n, hide_par);
         }
     }
 
@@ -505,16 +537,14 @@ impl Store {
         }
         if call.action == Action::MoveControl {
             if let Some(n) = n {
-                let hide = self.stored_par(slot, n, look.hide).unwrap_or(0);
                 if a < 1 || b < 1 {
-                    self.keep(slot, n, look.hide, hide | HIDE_WHOLE_CONTROL);
+                    self.set_grid_hidden(slot, n, look.hide, true);
                 } else {
                     for (par, value) in [
                         (look.grid_x, a),
                         (look.grid_y, b),
                         (look.pos_x, grid_pos(a, 92)),
                         (look.pos_y, grid_pos(b, 21)),
-                        (look.hide, hide & !HIDE_WHOLE_CONTROL),
                     ] {
                         self.keep(slot, n, par, value);
                     }
@@ -524,6 +554,13 @@ impl Store {
                     if look.pos_y_px != 0 {
                         self.keep(slot, n, look.pos_y_px, 0);
                     }
+                    if let Some(explicit) = cell_mut(&mut self.explicit_hide, slot, n) {
+                        *explicit &= !HIDE_WHOLE_CONTROL;
+                    }
+                    if let Some(flag) = cell_mut(&mut self.grid_hidden, slot, n) {
+                        *flag = false;
+                    }
+                    self.sync_hide(slot, n, look.hide);
                 }
             }
             return Some(HostValue::Nothing);

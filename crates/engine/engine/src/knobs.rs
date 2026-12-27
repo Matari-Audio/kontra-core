@@ -48,7 +48,13 @@ impl Engine {
         if target == ir::KnobTarget::Speed
             && let Ok(gi) = usize::try_from(group)
         {
-            for s in self.voices.iter_mut().filter(|s| s.voice.is_active()) {
+            let live_end = self.live_end.min(self.voices.len());
+            for s in self
+                .voices
+                .iter_mut()
+                .take(live_end)
+                .filter(|s| s.voice.is_active())
+            {
                 if self
                     .plan
                     .zones
@@ -80,22 +86,21 @@ impl Engine {
         }
         let y = match *target {
             ir::KnobTarget::Impulse(knob) => self.impulse_knob(knob, slot, generic)?,
-            _ => *self.knob_mut(*target, group, slot, generic)?,
+            _ => self.knob_val(*target, group, slot, generic)?,
         };
         Some((law.invert(y) * 1e6).round() as i32)
     }
 
     /// Row `n`, or the [`ir::KnobTarget::LfoSteps`] row after it when `n`
     /// sets the rate of a stepped LFO.
-    pub(crate) fn row(&mut self, n: u16, group: i32, slot: i32) -> u16 {
-        let plan = Arc::clone(&self.plan);
-        let Some(script) = plan.scripts.get(usize::from(self.running.slot)) else {
+    pub(crate) fn row(&self, n: u16, group: i32, slot: i32) -> u16 {
+        let Some(script) = self.plan.scripts.get(usize::from(self.running.slot)) else {
             return n;
         };
         self.row_with(script, n, group, slot)
     }
 
-    fn row_with(&mut self, script: &crate::ScriptPlan, n: u16, group: i32, slot: i32) -> u16 {
+    fn row_with(&self, script: &crate::ScriptPlan, n: u16, group: i32, slot: i32) -> u16 {
         let next = n.saturating_add(1);
         let target = |k: u16| script.knobs.get(usize::from(k)).map(|r| r.0);
         if target(n) != Some(ir::KnobTarget::LfoRate)
@@ -103,7 +108,7 @@ impl Engine {
         {
             return n;
         }
-        let lfo = self.group_mut(group).and_then(|g| g.lfo_mut(slot));
+        let lfo = self.group_ref(group).and_then(|g| g.lfo(slot));
         match lfo.map(|l| l.rate) {
             Some(ir::Rate::Steps { .. }) => next,
             _ => n,
@@ -199,7 +204,7 @@ impl Engine {
             return live.get(k).copied();
         }
         let (field, law) = laws(&plan, self.own_laws(&plan, at, slot), knob, at, slot).next()?;
-        let y = field.value(self.effect_mut(group, slot, generic)?)?;
+        let y = field.value(self.effect_mut_untracked(group, slot, generic)?)?;
         Some(law.invert(y))
     }
 
@@ -354,6 +359,46 @@ impl Engine {
         }
         self.refresh_all(None);
         true
+    }
+
+    /// Read-only knob value lookup; never calls [`Self::group_written`].
+    fn knob_val(
+        &mut self,
+        target: ir::KnobTarget,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<f32> {
+        match target {
+            ir::KnobTarget::Effect(p) => p
+                .slot_field_mut(self.effect_mut_untracked(group, slot, generic)?)
+                .copied(),
+            ir::KnobTarget::Slot(_) | ir::KnobTarget::Impulse(_) => None,
+            ir::KnobTarget::Speed => self.group_ref(group)?.speed,
+            ir::KnobTarget::LfoRate
+            | ir::KnobTarget::LfoSteps
+            | ir::KnobTarget::LfoWidth
+            | ir::KnobTarget::LfoPhase
+            | ir::KnobTarget::LfoWeight(_) => {
+                let lfo = self.group_ref(group)?.lfo(slot)?;
+                if target == ir::KnobTarget::LfoPhase {
+                    return Some(lfo.phase);
+                }
+                match (target, &lfo.rate, &lfo.wave) {
+                    (ir::KnobTarget::LfoRate, ir::Rate::Hz(hz), _) => Some(*hz),
+                    (ir::KnobTarget::LfoSteps, ir::Rate::Steps { count, .. }, _) => Some(*count),
+                    (
+                        ir::KnobTarget::LfoWidth,
+                        _,
+                        ir::Wave::Square { width } | ir::Wave::Multi { width, .. },
+                    ) => Some(*width),
+                    (ir::KnobTarget::LfoWeight(w), _, ir::Wave::Multi { weights, .. }) => {
+                        weights.get(usize::from(w)).copied()
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     fn knob_mut(

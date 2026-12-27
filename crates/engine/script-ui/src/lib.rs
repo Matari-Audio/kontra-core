@@ -18,6 +18,7 @@ const PARS: usize = 128;
 const TEXTS: usize = 4;
 const ENTRIES: usize = 31;
 const KEYS: usize = 128;
+const FONTS: usize = 512;
 
 /// Most files one drop hands a script; more are left out.
 pub const DROPPED: usize = 32;
@@ -151,6 +152,8 @@ pub struct Store {
     ranges: Vec<KeyRange>,
     pages: Box<[Page]>,
     generations: Box<[Box<[u32]>]>,
+    explicit_hide: Box<[Box<[i32]>]>,
+    grid_hidden: Box<[Box<[bool]>]>,
     fonts: Vec<(u8, Text)>,
     click: Option<(u8, usize, [bool; 3], u32)>,
     pending: Option<(u8, usize, u32)>,
@@ -219,8 +222,10 @@ impl Store {
             pressed_support: false,
             ranges: Vec::new(),
             pages: counts.clone().map(|_| Page::UNSET).collect(),
-            generations: grid_of(counts, || 0),
-            fonts: Vec::with_capacity(64),
+            generations: grid_of(counts.clone(), || 0),
+            explicit_hide: grid_of(counts.clone(), || 0),
+            grid_hidden: grid_of(counts, || false),
+            fonts: Vec::with_capacity(FONTS),
             click: None,
             pending: None,
             dropped: Vec::with_capacity(DROPPED),
@@ -484,14 +489,16 @@ impl Store {
         if let Ok(id) = text.parse::<i32>() {
             return id;
         }
-        if text.is_empty() || text.contains(['/', '\\']) {
+        let normalized = normalize_font_path(name);
+        let norm = normalized.as_str();
+        if !is_safe_relative_font_path(norm) {
             return 0;
         }
         let mine = self.fonts.iter().filter(|(s, _)| *s == slot);
-        let at = mine.clone().position(|(_, n)| n.as_str() == text);
+        let at = mine.clone().position(|(_, n)| n.as_str() == norm);
         let n = at.unwrap_or_else(|| mine.count());
         if at.is_none() && self.fonts.len() < self.fonts.capacity() {
-            self.fonts.push((slot, name));
+            self.fonts.push((slot, normalized));
         }
         FIRST_FONT.saturating_add(i32::try_from(n).unwrap_or(i32::MAX))
     }
@@ -731,6 +738,32 @@ pub const fn entry_par(par: i32, index: i32) -> i32 {
     par + (index + 1) * ENTRY
 }
 
+fn normalize_font_path(name: Text) -> Text {
+    let text = name.as_str();
+    if !text.contains('\\') {
+        return name;
+    }
+    let mut buf = [0u8; 256];
+    let bytes = text.as_bytes();
+    let Some(dst_slice) = buf.get_mut(..bytes.len()) else {
+        return Text::EMPTY;
+    };
+    for (dst, &src) in dst_slice.iter_mut().zip(bytes) {
+        *dst = if src == b'\\' { b'/' } else { src };
+    }
+    buf.get(..bytes.len())
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .map_or(Text::EMPTY, |s| Text::from_str_cut(s).0)
+}
+
+fn is_safe_relative_font_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains(':') {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,5 +925,162 @@ mod tests {
         store.set_control_par(&c, 0, &mut cells, 100, look.grid_y, 2);
         assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x_px), 1);
         assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y_px), 0);
+    }
+
+    #[test]
+    fn move_control_zero_then_move_control_px_restores_visibility_without_clobbering_explicit_hide()
+    {
+        const HIDE_WHOLE: i32 = 16;
+        const HIDE_BG: i32 = 1;
+        let look = LookPars {
+            pos_x: 10,
+            pos_y: 11,
+            pos_x_px: 12,
+            pos_y_px: 13,
+            grid_x: 14,
+            grid_y: 15,
+            hide: 18,
+            ..LookPars::default()
+        };
+        let c = Controls {
+            first: 100,
+            cells: vec![Some(0)],
+            kinds: vec![4],
+            look,
+            ..Controls::default()
+        };
+        let mut store = Store::new([(1, &[][..])].into_iter());
+        let mut cells = [0i64; 1];
+        let run = |store: &mut Store, cells: &mut [i64], action: Action, ints: &[i64]| {
+            let mut out = Text::EMPTY;
+            let mut call = HostCall {
+                action,
+                context: 0,
+                ints,
+                texts: &[],
+                cells,
+                text_cells: &mut [],
+                text_out: &mut out,
+            };
+            store.ui_call(&c, 0, &mut call)
+        };
+
+        // Explicit HIDE_PART_BG stays preserved across grid hide -> pixel move.
+        store.set_control_par(&c, 0, &mut cells, 100, look.hide, HIDE_BG);
+        run(&mut store, &mut cells, Action::MoveControl, &[100, 0, 0]);
+        assert_eq!(
+            store.control_par(&c, 0, &cells, 100, look.hide),
+            HIDE_BG | HIDE_WHOLE,
+            "move_control(0, 0) must set grid-hidden bit while keeping explicit hide flags"
+        );
+        run(
+            &mut store,
+            &mut cells,
+            Action::MoveControlPx,
+            &[100, 10, 20],
+        );
+        assert_eq!(
+            store.control_par(&c, 0, &cells, 100, look.hide),
+            HIDE_BG,
+            "move_control_px(10, 20) must clear grid-hidden bit so control becomes visible"
+        );
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x), 10);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_y), 20);
+
+        // Explicit HIDE_WHOLE_CONTROL must stay hidden after move_control_px.
+        store.set_control_par(&c, 0, &mut cells, 100, look.hide, HIDE_WHOLE);
+        run(
+            &mut store,
+            &mut cells,
+            Action::MoveControlPx,
+            &[100, 30, 40],
+        );
+        assert_eq!(
+            store.control_par(&c, 0, &cells, 100, look.hide),
+            HIDE_WHOLE,
+            "explicit HIDE_WHOLE_CONTROL must not be cleared by move_control_px"
+        );
+    }
+
+    #[test]
+    fn grid_x_zero_hides_and_grid_x_positive_restores_visibility() {
+        const HIDE_WHOLE: i32 = 16;
+        let look = LookPars {
+            pos_x: 10,
+            pos_y: 11,
+            pos_x_px: 12,
+            pos_y_px: 13,
+            grid_x: 14,
+            grid_y: 15,
+            hide: 18,
+            ..LookPars::default()
+        };
+        let c = Controls {
+            first: 100,
+            cells: vec![Some(0)],
+            kinds: vec![4],
+            look,
+            ..Controls::default()
+        };
+        let mut store = Store::new([(1, &[][..])].into_iter());
+        let mut cells = [0i64; 1];
+
+        // Kontakt 8.13 oracle (`control_pars_2`, `control_pars_6`): `set_control_par`
+        // for `GRID_X <= 0` clamps to cell 1 (pos 0) without setting `HIDE_WHOLE_CONTROL`.
+        store.set_control_par(&c, 0, &mut cells, 100, look.grid_x, 0);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.grid_x), 1);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x), 0);
+        assert_eq!(
+            store.control_par(&c, 0, &cells, 100, look.hide) & HIDE_WHOLE,
+            0,
+            "GRID_X = 0 must clamp to cell 1 without hiding (matches Kontakt 8.13 oracle)"
+        );
+
+        store.set_control_par(&c, 0, &mut cells, 100, look.grid_x, 2);
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.grid_x), 2);
+        assert_eq!(
+            store.control_par(&c, 0, &cells, 100, look.hide) & HIDE_WHOLE,
+            0,
+            "GRID_X = 2 must remain visible"
+        );
+        assert_eq!(store.control_par(&c, 0, &cells, 100, look.pos_x), 92);
+    }
+
+    #[test]
+    fn font_id_supports_safe_subfolders_and_512_capacity() {
+        let mut store = Store::new([(1, &[][..])].into_iter());
+        let sub = store.font_id(0, Text::from_str_cut("fonts/ui/main_12").0);
+        assert_eq!(sub, FIRST_FONT);
+        assert_eq!(store.font(0, sub), Some("fonts/ui/main_12"));
+
+        // Backslash separator normalizes to `/` and deduplicates.
+        assert_eq!(
+            store.font_id(0, Text::from_str_cut(r"fonts\ui\main_12").0),
+            sub
+        );
+
+        // Unsafe / traversal / absolute paths are rejected.
+        for bad in [
+            "",
+            "/abs/font",
+            "../escape",
+            "a/../b",
+            "a//b",
+            "C:/win/font",
+        ] {
+            assert_eq!(
+                store.font_id(0, Text::from_str_cut(bad).0),
+                0,
+                "unsafe font path {bad:?} must be rejected"
+            );
+        }
+
+        // Capacity supports 512 distinct fonts (well past the previous 64 cap).
+        for i in 1..200 {
+            let name = format!("sub/font_{i}");
+            let id = store.font_id(0, Text::from_str_cut(name.as_str()).0);
+            assert_eq!(id, FIRST_FONT + i);
+            assert_eq!(store.font(0, id), Some(name.as_str()));
+        }
     }
 }

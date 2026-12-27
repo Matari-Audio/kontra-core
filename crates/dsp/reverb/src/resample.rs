@@ -72,6 +72,8 @@ pub(crate) struct Pair {
     head: usize,
     fill: usize,
     low: Box<[[f32; 2]]>,
+    /// True when `hist`, `low_hist`, and `fifo` are all zeros (enables O(1) `idle`).
+    clean: bool,
 }
 
 impl Pair {
@@ -92,7 +94,31 @@ impl Pair {
             // The low-rate frame 0 (silence) is already upsampled.
             fill: n,
             low: vec![[0.0; 2]; BLOCK / n + 2].into(),
+            clean: true,
         }
+    }
+
+    /// Advances the resampler by `len` silent host frames in O(1) without
+    /// running the polyphase FIR filters, returning the number of low-rate frames.
+    pub(crate) fn idle(&mut self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        if !self.clean {
+            self.hist.fill([0.0; 2]);
+            self.low_hist.fill([0.0; 2]);
+            self.fifo.fill([0.0; 2]);
+            self.clean = true;
+        }
+        let total = self.phase + len;
+        let low_frames = total / self.n;
+        self.phase = total % self.n;
+        self.hw = (self.hw + len) % self.hist.len();
+        self.lw = (self.lw + low_frames) & 15;
+        let cap = self.fifo.len();
+        self.head = (self.head + len) % cap;
+        self.fill = (self.fill + low_frames * self.n).saturating_sub(len);
+        low_frames
     }
 
     /// Runs `core` at the low rate on `io` (at most [`BLOCK`] frames) in place.
@@ -102,6 +128,7 @@ impl Pair {
     }
 
     pub(crate) fn process(&mut self, io: &mut [[f32; 2]], core: impl FnOnce(&mut [[f32; 2]])) {
+        self.clean = false;
         let n = self.n;
         let hl = self.hist.len();
         let mut count = 0;

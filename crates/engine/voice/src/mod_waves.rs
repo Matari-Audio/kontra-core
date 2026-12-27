@@ -143,7 +143,7 @@ const fn eval_wave(wave: usize, p: f64) -> f64 {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::indexing_slicing)]
 const fn build_waves() -> [[i16; STEPS]; 8] {
     let mut waves = [[0i16; STEPS]; 8];
     let mut w = 0;

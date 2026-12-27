@@ -67,9 +67,17 @@ enum Done {
         Option<(u32, u32)>,
         bool,
         Option<(Arc<Image>, f32)>,
+        Option<String>,
     ),
     Outline(AssetRef, Option<Font>),
     VectorSvg(AssetRef, Option<Arc<VectorSvg>>),
+}
+
+/// Recorded image decode failure (oversized strip, corrupt payload, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeFailure {
+    pub path: String,
+    pub reason: String,
 }
 
 /// A picture font's 256 glyphs, in Windows-1252 order.
@@ -78,6 +86,10 @@ pub type Glyphs = Arc<[Arc<Image>]>;
 static ARRIVED: AtomicBool = AtomicBool::new(false);
 static DECODES: AtomicUsize = AtomicUsize::new(0);
 static PNG_DECODES: AtomicUsize = AtomicUsize::new(0);
+static DECODE_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Maximum number of distinct decode failures retained per [`Pictures`] store.
+const MAX_FAILURES: usize = 256;
 
 /// Whether a picture arrived since the last call.
 pub fn arrived() -> bool {
@@ -96,6 +108,12 @@ pub fn png_decodes() -> usize {
     PNG_DECODES.load(Ordering::Relaxed)
 }
 
+/// How many image decodes failed or were skipped (e.g. oversized/corrupt) in this process.
+#[must_use]
+pub fn decode_failures() -> usize {
+    DECODE_FAILURES.load(Ordering::Relaxed)
+}
+
 /// Process-wide content-keyed decode cache so reopened faces reuse pixels/textures.
 mod shared {
     use std::collections::HashMap;
@@ -105,7 +123,7 @@ mod shared {
     use super::{DECODES, Font, Image, Ordering, VectorSvg, Whole};
 
     const BUDGET: usize = 256 << 20;
-    const SHEET_BUDGET: usize = 64 << 20;
+    const SHEET_BUDGET: usize = 256 << 20;
 
     #[derive(Clone)]
     pub(super) enum Parsed {
@@ -377,6 +395,8 @@ pub struct Pictures {
     device_bits: u64,
     /// Monotonic counter incremented whenever any decoded picture/font/vector arrives.
     arrivals: u64,
+    /// Skipped or failed image decodes recorded by the worker (bounded & deduplicated).
+    failures: Vec<DecodeFailure>,
 }
 
 static LIVE_POOLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -494,6 +514,7 @@ impl Pictures {
             small_scale: 1.,
             device_bits: 1.0_f64.to_bits(),
             arrivals: 0,
+            failures: Vec::new(),
         }
     }
 
@@ -514,6 +535,7 @@ impl Pictures {
                     self.fonts.remove(&asset);
                     self.outlines.remove(&asset);
                     self.vectors.remove(&asset);
+                    self.failures.retain(|f| f.path != *old_path);
                 }
                 self.paths.insert(asset, path.to_owned());
             }
@@ -559,6 +581,24 @@ impl Pictures {
     #[must_use]
     pub fn arrivals(&self) -> u64 {
         self.arrivals
+    }
+
+    /// Image assets whose decode failed or was skipped (e.g. exceeding [`LIMIT`]).
+    #[must_use]
+    pub fn failures(&self) -> &[DecodeFailure] {
+        &self.failures
+    }
+
+    fn record_failure(&mut self, path: String, reason: String) {
+        DECODE_FAILURES.fetch_add(1, Ordering::Relaxed);
+        if self.failures.len() < MAX_FAILURES
+            && !self
+                .failures
+                .iter()
+                .any(|f| f.path == path && f.reason == reason)
+        {
+            self.failures.push(DecodeFailure { path, reason });
+        }
     }
 
     fn enqueue(&mut self, job: Job) {
@@ -791,14 +831,20 @@ impl Pictures {
                     arrived = true;
                     self.vectors.insert(asset, Some(vector));
                 }
-                Done::Image(asset, _, scale, _, true, image) => {
+                Done::Image(asset, _, scale, _, true, image, failure) => {
+                    if let Some(reason) = failure {
+                        self.record_failure(path, reason);
+                    }
                     let g = image
                         .as_ref()
                         .and_then(|(img, _)| glyphs_at_scale(img, scale));
                     arrived |= g.is_some();
                     self.fonts.insert(asset, g);
                 }
-                Done::Image(asset, n, scale, target_size, false, image) => {
+                Done::Image(asset, n, scale, target_size, false, image, failure) => {
+                    if let Some(reason) = failure {
+                        self.record_failure(path, reason);
+                    }
                     let sb = scale.to_bits();
                     if let Some((img, density)) = &image {
                         self.last.insert((asset, sb), (Arc::clone(img), *density));
@@ -1117,6 +1163,7 @@ fn run_job(
         }
         at(image, eff_scale / got).map(|img| (Arc::new(img), eff_scale))
     };
+    let mut failure: Option<String> = None;
     let image = if job.path.starts_with("@stock/") {
         stock::frame(&job.path, job.meta, job.frame).and_then(|i| finish((i, 1.)))
     } else {
@@ -1180,19 +1227,27 @@ fn run_job(
                             },
                         );
                     let key = frame_cache_key(content_hash, &job, density, look);
-                    return shared::image(key, || {
+                    let out = shared::image(key, || {
                         let raw = slice_raw_sheet(&sheet, job.meta, job.frame)?;
                         let image = apply_alpha_policy(raw, job.meta.alpha);
                         finish((image, density))
                     });
+                    if out.is_none() {
+                        failure = Some(describe_decode_failure(&bytes, job.meta, job.frame));
+                    }
+                    return out;
                 }
                 let key = frame_cache_key(content_hash, &job, density, look);
-                shared::image(key, || {
+                let out = shared::image(key, || {
                     let want = if job.font { 1. } else { job.scale / density };
                     let (image, got) =
                         decode_sized(&bytes, job.meta, job.frame, want, job.target_size)?;
                     finish((image, got * density))
-                })
+                });
+                if out.is_none() {
+                    failure = Some(describe_decode_failure(&bytes, job.meta, job.frame));
+                }
+                out
             })
         }
     };
@@ -1203,6 +1258,7 @@ fn run_job(
         job.target_size,
         job.font,
         image,
+        failure,
     )
 }
 
@@ -1285,7 +1341,70 @@ pub fn glyph(c: char) -> usize {
     }
 }
 
-const LIMIT: usize = 32 << 20;
+/// Ceiling for a single decoded RGBA8 sheet or frame (128 MiB): accommodates
+/// large Kontakt animated sprite strips while guarding against OOM on hostile
+/// image dimensions.
+const LIMIT: usize = 128 << 20;
+
+/// Diagnostic explanation when decoding non-empty asset bytes returned `None`.
+fn describe_decode_failure(bytes: &[u8], meta: ImageMeta, frame: u32) -> String {
+    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")
+        && bytes.get(12..16) == Some(b"IHDR")
+        && let (Some(wb), Some(hb)) = (
+            bytes.get(16..20).and_then(|s| <[u8; 4]>::try_from(s).ok()),
+            bytes.get(20..24).and_then(|s| <[u8; 4]>::try_from(s).ok()),
+        )
+    {
+        let w = u32::from_be_bytes(wb) as usize;
+        let h = u32::from_be_bytes(hb) as usize;
+        if let Some(rgba) = w.checked_mul(h).and_then(|p| p.checked_mul(4))
+            && rgba > LIMIT
+        {
+            return format!(
+                "oversized PNG ({w}x{h}, {rgba} bytes > {} MiB limit, frames={}, frame={frame})",
+                LIMIT >> 20,
+                meta.frames
+            );
+        }
+        return format!(
+            "PNG decode failed ({w}x{h}, frames={}, frame={frame})",
+            meta.frames
+        );
+    }
+    if bytes.get(..2) == Some(b"BM")
+        && let (Some(wb), Some(hb)) = (
+            bytes.get(18..22).and_then(|s| <[u8; 4]>::try_from(s).ok()),
+            bytes.get(22..26).and_then(|s| <[u8; 4]>::try_from(s).ok()),
+        )
+    {
+        let w = i32::from_le_bytes(wb);
+        let h = i32::from_le_bytes(hb).unsigned_abs();
+        return format!(
+            "BMP decode failed or exceeds {} MiB limit ({w}x{h})",
+            LIMIT >> 20
+        );
+    }
+    if let Some(hdr) = bytes.get(..18).and_then(|s| <[u8; 18]>::try_from(s).ok())
+        && hdr[1] <= 1
+        && matches!(hdr[2], 1 | 2 | 3 | 9 | 10 | 11)
+    {
+        let w = usize::from(u16::from_le_bytes([hdr[12], hdr[13]]));
+        let h = usize::from(u16::from_le_bytes([hdr[14], hdr[15]]));
+        if let Some(rgba) = w.checked_mul(h).and_then(|p| p.checked_mul(4))
+            && rgba > LIMIT
+        {
+            return format!(
+                "oversized TGA ({w}x{h}, {rgba} bytes > {} MiB limit)",
+                LIMIT >> 20
+            );
+        }
+    }
+    format!(
+        "image decode failed ({} bytes, frames={}, frame={frame})",
+        bytes.len(),
+        meta.frames
+    )
+}
 
 fn expand_rgb(px: &[u8]) -> impl Iterator<Item = u8> + '_ {
     px.as_chunks::<3>()
@@ -1477,6 +1596,9 @@ fn decode_raw(
     if fw == 0 || fh == 0 || x + fw > w || y + fh > h {
         return None;
     }
+    if fw.checked_mul(fh)?.checked_mul(4)? > LIMIT {
+        return None;
+    }
     PNG_DECODES.fetch_add(1, Ordering::Relaxed);
     let mut out = Vec::with_capacity(fw * fh * 4);
     let mut take = |row: &[u8]| -> Option<()> {
@@ -1495,6 +1617,9 @@ fn decode_raw(
         Some(())
     };
     if reader.info().interlaced {
+        if w.checked_mul(h)?.checked_mul(4)? > LIMIT {
+            return None;
+        }
         let mut all = vec![0; reader.output_buffer_size()?];
         reader.next_frame(&mut all).ok()?;
         for row in all.chunks_exact(w * channels).skip(y).take(fh) {
@@ -3414,6 +3539,82 @@ mod tests {
         assert!(
             has_aa_shoulder,
             "2x glyph strip must reconstruct smooth anti-aliased diagonal contours"
+        );
+    }
+
+    #[test]
+    fn large_sprite_strip_above_32_mib_decodes_and_oversized_records_failure() {
+        // 1. A 256×36864 vertical 144-frame RGBA strip is 36 MiB (> old 32 MiB LIMIT, < 128 MiB).
+        let (w, fh, frames) = (256u32, 256u32, 144u32);
+        let h = fh * frames;
+        let mut strip_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut strip_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fastest);
+            let mut writer = enc.write_header().expect("png header");
+            let mut stream = writer.stream_writer().expect("png stream");
+            let row = vec![42u8; (w * 4) as usize];
+            for _ in 0..h {
+                std::io::Write::write_all(&mut stream, &row).expect("write row");
+            }
+            stream.finish().expect("finish png");
+        }
+
+        // 2. A synthetic BMP claiming 16000×16000 (1 GiB RGBA > 128 MiB LIMIT).
+        let mut huge_bmp = vec![0u8; 54];
+        huge_bmp[0..2].copy_from_slice(b"BM");
+        huge_bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        huge_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        huge_bmp[18..22].copy_from_slice(&16_000i32.to_le_bytes());
+        huge_bmp[22..26].copy_from_slice(&16_000i32.to_le_bytes());
+        huge_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        huge_bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+
+        let before_failures = decode_failures();
+        let mut pictures = Pictures::new(Box::new(move |p| match p {
+            "large_strip.png" => Some(strip_png.clone()),
+            "hostile.bmp" => Some(huge_bmp.clone()),
+            _ => None,
+        }));
+        let strip_meta = ImageMeta {
+            frames,
+            axis: Orientation::Vertical,
+            ..ImageMeta::default()
+        };
+        let _ = pictures.frame(AssetRef(0), "large_strip.png", strip_meta, 7, 1.0);
+        let _ = pictures.frame(AssetRef(1), "hostile.bmp", ImageMeta::default(), 0, 1.0);
+        for _ in 0..5000 {
+            pictures.poll();
+            if pictures.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let got = pictures
+            .frame(AssetRef(0), "large_strip.png", strip_meta, 7, 1.0)
+            .expect("36 MiB multi-frame PNG strip must decode under 128 MiB limit");
+        assert_eq!((got.width, got.height), (256, 256));
+
+        assert!(
+            pictures
+                .frame(AssetRef(1), "hostile.bmp", ImageMeta::default(), 0, 1.0)
+                .is_none(),
+            "hostile 1 GiB BMP must be rejected"
+        );
+        assert!(
+            decode_failures() > before_failures,
+            "oversized decode failure must increment decode_failures()"
+        );
+        assert!(
+            pictures
+                .failures()
+                .iter()
+                .any(|f| f.path == "hostile.bmp" && f.reason.contains("128 MiB")),
+            "expected recorded failure for hostile.bmp, got {:?}",
+            pictures.failures()
         );
     }
 }

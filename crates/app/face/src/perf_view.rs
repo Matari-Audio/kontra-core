@@ -297,7 +297,24 @@ fn control(name: String, kind: ControlKind, v: &Json, parent: Option<&str>) -> V
             } else {
                 range
             };
-            vec![size("width"), size("height"), range]
+            let mut params = vec![size("width"), size("height"), range];
+            if let Some(count) = int(v.at("steps").at("count")).filter(|&c| c > 0) {
+                params.push(count);
+            }
+            params
+        }
+        ControlKind::Xy => {
+            let cursors = v
+                .at("cursors")
+                .as_array()
+                .map(|a| i32::try_from(a.len()).unwrap_or(16))
+                .or_else(|| int(v.at("cursors")))
+                .or_else(|| int(v.at("cursors").at("count")))
+                .or_else(|| int(v.at("cursorCount")))
+                .or_else(|| int(v.at("numCursors")))
+                .filter(|&n| n > 0)
+                .unwrap_or(16);
+            vec![cursors]
         }
         _ => vec![],
     };
@@ -390,5 +407,31 @@ mod tests {
             btn.ints
                 .contains(&("$CONTROL_PAR_TEXT_ALIGNMENT".into(), 2))
         );
+    }
+
+    #[test]
+    fn parses_nckp_xy_cursor_count_and_table_steps_count() {
+        let view = parse(
+            br#"{"value":{"performanceView":{"controls":[
+              {"index":14,"value":{"common":{"id":"pad"},
+                "cursors":[{"x":0.5,"y":0.5},{"x":0.2,"y":0.8},{"x":0.7,"y":0.1}]}},
+              {"index":14,"value":{"common":{"id":"default_pad"}}},
+              {"index":9,"value":{"common":{"id":"seq","size":{"width":160,"height":40}},
+                "maxValue":127,"steps":{"count":32,"visible":16}}}
+            ]}}}"#,
+        )
+        .unwrap();
+        let [pad, default_pad, seq] = view.controls.as_slice() else {
+            panic!("{:?}", view.controls);
+        };
+        assert_eq!(pad.name, "?pad");
+        assert_eq!(pad.kind, ControlKind::Xy);
+        assert_eq!(pad.params, [3]);
+        assert_eq!(default_pad.name, "?default_pad");
+        assert_eq!(default_pad.params, [16]);
+        assert_eq!(seq.name, "%seq");
+        assert_eq!(seq.kind, ControlKind::Table);
+        assert_eq!(seq.params, [160, 40, 127, 32]);
+        assert!(seq.ints.contains(&("table_steps_shown".into(), 16)));
     }
 }

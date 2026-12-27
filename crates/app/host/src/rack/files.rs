@@ -8,13 +8,19 @@
 //! file first. A rack with no save folder (a test, a tool) writes nothing:
 //! its saves report failure.
 
+use std::borrow::Cow;
+use std::fmt;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kontra_engine::Text;
 use kontra_engine::files::{self, ArrayKind, FileReply, FileRequest};
 
 use super::{Command, Rack};
+
+/// Maximum distinct missing `.nka`/`.mid` file paths recorded per part.
+pub(crate) const MAX_MISSING_FILES: usize = 32;
 
 /// Internal sentinel path used by [`Rack::request_midi_export`] to write a temp
 /// `.mid` file for `ui_label` outbound drag-and-drop without firing KSP `on async_complete`.
@@ -49,21 +55,75 @@ fn export_file_name(raw: &str) -> String {
 
 /// Reads the array files a script names: what it saved under `saves`,
 /// else the library's, relative to its resource container folder `rc`
-/// without case ([`read`]), or in the library's `Data` folder (`load_array` /
-/// `save_array` mode 1: `Samples/Data` beside the resource container).
-#[derive(Debug, Default)]
+/// without case ([`read`]), in the library's `Data` folder (`load_array` /
+/// `save_array` mode 1: `Samples/Data` beside the resource container), or
+/// inside the instrument's `.nkr` resource container (`resources`).
+///
+/// Failed lookups for valid `.nka`/`.mid` paths are recorded (deduplicated,
+/// bounded to [`MAX_MISSING_FILES`]) in `missing` so part diagnostics and
+/// telemetry report them honestly. Note that [`files::Files::read`] is only
+/// called during `Engine::new` (`on init`) and off-RT in [`Rack::files`],
+/// never on the audio thread.
+#[derive(Default)]
 pub(crate) struct DiskFiles {
     pub(crate) saves: Option<PathBuf>,
     pub(crate) rc: Option<Text>,
     pub(crate) data: Option<PathBuf>,
+    #[cfg(feature = "compat")]
+    pub(crate) resources: Option<Arc<Mutex<kontra_format_kontakt::Resources>>>,
+    pub(crate) missing: Arc<Mutex<Vec<String>>>,
+}
+
+impl fmt::Debug for DiskFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("DiskFiles");
+        s.field("saves", &self.saves)
+            .field("rc", &self.rc)
+            .field("data", &self.data);
+        #[cfg(feature = "compat")]
+        s.field("has_resources", &self.resources.is_some());
+        s.field("missing", &self.missing_files()).finish()
+    }
+}
+
+impl DiskFiles {
+    /// Snapshot of deduplicated missing `.nka`/`.mid` file paths recorded so far.
+    #[must_use]
+    pub(crate) fn missing_files(&self) -> Vec<String> {
+        self.missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+pub(crate) fn record_missing(log: &Mutex<Vec<String>>, path: &str) {
+    let norm = normalize_separators(path);
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = log.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= MAX_MISSING_FILES {
+        return;
+    }
+    if !guard.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+        guard.push(trimmed.to_owned());
+    }
 }
 
 impl files::Files for DiskFiles {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        read(
+        #[cfg(feature = "compat")]
+        let res = self.resources.as_deref();
+        #[cfg(not(feature = "compat"))]
+        let res = None;
+        read_with_resources(
             self.saves.as_deref(),
             self.rc.as_ref().map(Text::as_str),
             self.data.as_deref(),
+            res,
+            Some(&self.missing),
             path,
         )
     }
@@ -93,6 +153,16 @@ pub fn user_saves() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("kontra/arrays"))
 }
 
+/// Normalizes Windows backslashes (`\`) to POSIX separators (`/`) so paths
+/// like `"Data\\mappings.nka"` resolve cleanly on Linux and macOS.
+fn normalize_separators(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 /// Only array (`.nka`) and MIDI (`.mid`, `.midi`) files: a script names
 /// nothing else to read or write.
 fn nka(path: &str) -> Option<&Path> {
@@ -119,31 +189,95 @@ pub(super) fn saved(saves: Option<&Path>, path: &Path) -> Option<PathBuf> {
 /// Relative to the script's resource container folder `rc` (and its
 /// library, the folder above), names match without case: Kontakt's Chords
 /// tool asks for `../Library Data/Midi Files/` and ships `MIDI Files/`.
+#[cfg(test)]
 fn read(
     saves: Option<&Path>,
     rc: Option<&str>,
     data: Option<&Path>,
     path: &str,
 ) -> Option<Vec<u8>> {
-    let path = nka(path)?;
-    saved(saves, path)
+    read_with_resources(saves, rc, data, None, None, path)
+}
+
+#[cfg(feature = "compat")]
+fn read_from_resources(
+    resources: &Mutex<kontra_format_kontakt::Resources>,
+    norm: &str,
+    path: &Path,
+) -> Option<Vec<u8>> {
+    let mut res = resources.lock().unwrap_or_else(PoisonError::into_inner);
+    let trimmed = norm.trim_start_matches(['/', '.']);
+    let leaf = path.file_name().and_then(|n| n.to_str());
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_midi = ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi");
+    let mut candidates = Vec::with_capacity(5);
+    if !trimmed.is_empty() {
+        candidates.push(trimmed.to_owned());
+    }
+    if let Some(name) = leaf {
+        if is_midi {
+            candidates.push(format!("midi/{name}"));
+            candidates.push(format!("data/{name}"));
+        } else {
+            candidates.push(format!("data/{name}"));
+            candidates.push(format!("midi/{name}"));
+        }
+        candidates.push(name.to_owned());
+    }
+    for cand in candidates {
+        if let Some(bytes) = res.read(&cand) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn read_with_resources(
+    saves: Option<&Path>,
+    rc: Option<&str>,
+    data: Option<&Path>,
+    #[cfg(feature = "compat")] resources: Option<&Mutex<kontra_format_kontakt::Resources>>,
+    #[cfg(not(feature = "compat"))] _resources: Option<&()>,
+    missing: Option<&Mutex<Vec<String>>>,
+    raw_path: &str,
+) -> Option<Vec<u8>> {
+    let norm = normalize_separators(raw_path);
+    let path = nka(norm.as_ref())?;
+    let rc_norm = rc.map(normalize_separators);
+    let found = saved(saves, path)
         .and_then(|s| bounded(&s))
         .or_else(|| bounded(path))
         .or_else(|| {
             let data = data?;
             let name = path.to_str()?;
             let found =
-                kontra_format::paths::resolve_case_insensitive_bounded(data, data, name, None)?;
+                kontra_format::paths::resolve_case_insensitive_bounded(data, data, name, None)
+                    .or_else(|| {
+                        let stripped = name
+                            .strip_prefix("Data/")
+                            .or_else(|| name.strip_prefix("data/"))?;
+                        kontra_format::paths::resolve_case_insensitive_bounded(
+                            data, data, stripped, None,
+                        )
+                    })?;
             bounded(&found)
         })
         .or_else(|| {
-            let rc = Path::new(rc?);
+            let rc = Path::new(rc_norm.as_deref()?);
             let rest = path.strip_prefix(rc).ok()?.to_str()?;
             let library = rc.parent().unwrap_or(rc);
             let found =
                 kontra_format::paths::resolve_case_insensitive_bounded(rc, library, rest, None)?;
             bounded(&found)
-        })
+        });
+    #[cfg(feature = "compat")]
+    let found = found.or_else(|| read_from_resources(resources?, norm.as_ref(), path));
+    if found.is_none()
+        && let Some(log) = missing
+    {
+        record_missing(log, norm.as_ref());
+    }
+    found
 }
 
 /// The bytes of a regular file no larger than any resource a script loads
@@ -166,7 +300,8 @@ pub(super) fn bounded(path: &Path) -> Option<Vec<u8>> {
 /// Writes a save's values under `saves`; whether it could.
 fn write(saves: Option<&Path>, reply: &FileReply) -> bool {
     let r = reply.request;
-    let Some(at) = nka(r.path.as_str()).and_then(|p| saved(saves, p)) else {
+    let norm = normalize_separators(r.path.as_str());
+    let Some(at) = nka(norm.as_ref()).and_then(|p| saved(saves, p)) else {
         return false;
     };
     let bytes = match (&reply.midi, r.midi) {
@@ -289,7 +424,18 @@ impl Rack {
                 .and_then(|s| s.rc_folder);
             let rc = rc.as_ref().map(Text::as_str);
             let data = data_folder(p.source.as_deref().or(p.path.as_deref()));
-            let reply = Box::new(answer(self.saves.as_deref(), rc, data.as_deref(), request));
+            #[cfg(feature = "compat")]
+            let resources = p.script.resources.as_deref();
+            #[cfg(not(feature = "compat"))]
+            let resources = None;
+            let reply = Box::new(answer_with_resources(
+                self.saves.as_deref(),
+                rc,
+                data.as_deref(),
+                resources,
+                Some(&p.script.missing_files),
+                request,
+            ));
             // Only a load that read its file names a preset.
             if reply.loaded.is_some() {
                 p.named.loaded(request.path.as_str());
@@ -303,11 +449,23 @@ impl Rack {
     }
 }
 
-/// A load's values, filled from the file ([`read`]), or a save's reserved room.
+/// A load's values, filled from the file ([`read_with_resources`]), or a save's reserved room.
 pub(super) fn answer(
     saves: Option<&Path>,
     rc: Option<&str>,
     data: Option<&Path>,
+    request: FileRequest,
+) -> FileReply {
+    answer_with_resources(saves, rc, data, None, None, request)
+}
+
+fn answer_with_resources(
+    saves: Option<&Path>,
+    rc: Option<&str>,
+    data: Option<&Path>,
+    #[cfg(feature = "compat")] resources: Option<&Mutex<kontra_format_kontakt::Resources>>,
+    #[cfg(not(feature = "compat"))] resources: Option<&()>,
+    missing: Option<&Mutex<Vec<String>>>,
     request: FileRequest,
 ) -> FileReply {
     let len = request.len as usize;
@@ -333,7 +491,7 @@ pub(super) fn answer(
         return reply;
     }
     if request.midi.is_some() {
-        let smf = read(saves, rc, data, request.path.as_str())
+        let smf = read_with_resources(saves, rc, data, resources, missing, request.path.as_str())
             .and_then(|b| kontra_engine::midi_file::read(&b));
         reply.loaded = smf.as_ref().map(|_| (Vec::new(), Vec::new()));
         reply.midi = smf;
@@ -341,7 +499,7 @@ pub(super) fn answer(
     }
     let mut ints = vec![0; if text { 0 } else { len }];
     let mut texts = vec![Text::EMPTY; if text { len } else { 0 }];
-    let bytes = read(saves, rc, data, request.path.as_str());
+    let bytes = read_with_resources(saves, rc, data, resources, missing, request.path.as_str());
     let name = request.name.as_str();
     let filled =
         bytes.and_then(|b| files::fill(&b, name, (0, len), request.kind, &mut ints, &mut texts));
@@ -409,6 +567,88 @@ mod tests {
             super::read(Some(&saves), None, data.as_deref(), "StoreKit.nka").as_deref(),
             Some(&b"%StoreKit\n7\n"[..])
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows backslash paths like `"Data\\mappings.nka"` normalize to `/`
+    /// before path resolution so they load identically on Linux/macOS.
+    #[test]
+    fn windows_backslash_paths_normalize_before_lookup() {
+        use kontra_engine::files::Files as _;
+
+        let root = std::env::temp_dir().join(format!("kontra-win-slash-{}", std::process::id()));
+        let lib = root.join("WinLib");
+        std::fs::create_dir_all(lib.join("Data")).unwrap();
+        std::fs::create_dir_all(lib.join("Instruments")).unwrap();
+        std::fs::write(lib.join("Data/mappings.nka"), b"%mappings\n42\n").unwrap();
+
+        let disk = super::DiskFiles {
+            data: super::data_folder(Some(&lib.join("Instruments/Patch.nki"))),
+            ..super::DiskFiles::default()
+        };
+        assert_eq!(
+            disk.read("Data\\mappings.nka").as_deref(),
+            Some(&b"%mappings\n42\n"[..])
+        );
+        assert!(
+            disk.missing_files().is_empty(),
+            "resolved backslash path must not be recorded as missing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Failed `.nka`/`.mid` lookups are recorded deduplicated and bounded at
+    /// [`super::MAX_MISSING_FILES`] so diagnostics report missing script files honestly.
+    #[test]
+    fn missing_disk_files_are_recorded_deduplicated_and_bounded() {
+        use kontra_engine::files::Files as _;
+
+        let disk = super::DiskFiles::default();
+        assert!(disk.read("Data\\missing_a.nka").is_none());
+        assert!(disk.read("Data/missing_a.nka").is_none());
+        assert!(disk.read("midi\\groove.mid").is_none());
+        // Non-array/MIDI extensions are ignored (not valid script file types).
+        assert!(disk.read("secret.txt").is_none());
+        assert_eq!(
+            disk.missing_files(),
+            vec!["Data/missing_a.nka", "midi/groove.mid"]
+        );
+
+        for i in 0..(super::MAX_MISSING_FILES + 10) {
+            let _ = disk.read(&format!("extra_{i}.nka"));
+        }
+        assert_eq!(disk.missing_files().len(), super::MAX_MISSING_FILES);
+    }
+
+    /// When a `.nka`/`.mid` file is not loose in `Data/`, `DiskFiles` falls back
+    /// to the instrument's resource container (`Resources/data/<name>`, `Resources/midi/<name>`).
+    #[cfg(feature = "compat")]
+    #[test]
+    fn disk_files_falls_back_to_resources_container() {
+        use kontra_engine::files::Files as _;
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("kontra-nkr-fallback-{}", std::process::id()));
+        let lib = root.join("ResLib");
+        std::fs::create_dir_all(lib.join("Resources/data")).unwrap();
+        std::fs::create_dir_all(lib.join("Resources/midi")).unwrap();
+        std::fs::create_dir_all(lib.join("Instruments")).unwrap();
+        let nki = lib.join("Instruments/Patch.nki");
+        std::fs::write(&nki, b"").unwrap();
+        std::fs::write(lib.join("Resources/data/scales.nka"), b"%scales\n1\n2\n").unwrap();
+        std::fs::write(lib.join("Resources/midi/arp.mid"), b"MThd").unwrap();
+
+        let resources = Arc::new(Mutex::new(kontra_format_kontakt::Resources::open(&nki)));
+        let disk = super::DiskFiles {
+            resources: Some(resources),
+            ..super::DiskFiles::default()
+        };
+        assert_eq!(
+            disk.read("Data\\scales.nka").as_deref(),
+            Some(&b"%scales\n1\n2\n"[..])
+        );
+        assert_eq!(disk.read("arp.mid").as_deref(), Some(&b"MThd"[..]));
+        assert!(disk.missing_files().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

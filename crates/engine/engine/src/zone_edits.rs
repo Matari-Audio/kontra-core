@@ -138,12 +138,28 @@ impl Engine {
         }
     }
 
+    fn is_unpurge_queued(&self, group: u32) -> bool {
+        self.unpurge_queued
+            .get(group as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn set_unpurge_queued(&mut self, group: u32, queued: bool) {
+        if let Some(slot) = self.unpurge_queued.get_mut(group as usize) {
+            *slot = queued;
+        }
+    }
+
+    fn is_group_dormant(&self, group: u32) -> bool {
+        self.plan.dormant.iter().any(|d| d.group == group) || self.is_group_evicted(group)
+    }
+
     /// Un-purges `group`: at once when it is loaded (KSP `purge_group`);
     /// when it is dormant ([`Plan::dormant`]) or evicted, the host loads it and the
     /// async id completes then, so the first note after it plays the group.
     pub(crate) fn unpurge(&mut self, group: u32) -> i32 {
-        let dormant =
-            self.plan.dormant.iter().any(|d| d.group == group) || self.is_group_evicted(group);
+        let dormant = self.is_group_dormant(group);
         if !dormant || self.building {
             if let Some(g) = self.groups.get_mut(group as usize) {
                 g.purged = false;
@@ -155,11 +171,7 @@ impl Engine {
             // Built from `on init` or a restore (a snapshot picks its
             // sounds there): nothing of a dormant group is loaded yet, so
             // the host still loads it, once; no script waits on that.
-            let asked = self.unpurges.iter().any(|u| u.group == group);
-            // A load can unpurge many groups at once (Modern & Massive's
-            // `on persistence_changed` wakes every selected drum and mic).
-            // The 16-slot limit is only for the real-time path; during build
-            // we are on the control thread and may grow the list.
+            let asked = self.is_unpurge_queued(group);
             if dormant
                 && !asked
                 && (self.building || self.unpurges.len() < self.unpurges.capacity())
@@ -168,16 +180,74 @@ impl Engine {
                     group,
                     waiter: None,
                 });
+                self.set_unpurge_queued(group, true);
             }
             return self.start_async(Exit::Done);
         }
-        if self.unpurges.len() >= 16 {
+        if self.unpurges.len() >= self.unpurges.capacity() {
             return self.start_async(Exit::Failed);
         }
         let id = self.next_async_id();
         let waiter = Some((self.running.slot, id));
         self.unpurges.push(Unpurge { group, waiter });
+        self.set_unpurge_queued(group, true);
         id
+    }
+
+    /// Un-purges every group (`purge_group($ALL_GROUPS, 1)`), using the pre-allocated
+    /// `unpurges` queue with zero audio-thread allocations and one async id for the batch.
+    pub(crate) fn unpurge_all(&mut self) -> i32 {
+        let mut last_queued: Option<usize> = None;
+        let mut overflow = false;
+        let slot = self.running.slot;
+        for gi in 0..self.groups.len() {
+            let Ok(group) = u32::try_from(gi) else {
+                break;
+            };
+            let dormant = self.is_group_dormant(group);
+            if !dormant || self.building {
+                if let Some(g) = self.groups.get_mut(gi) {
+                    g.purged = false;
+                }
+                if self.building {
+                    self.purges
+                        .retain(|p| p.group != group || p.waiter.is_some());
+                }
+                let asked = self.is_unpurge_queued(group);
+                if dormant
+                    && !asked
+                    && (self.building || self.unpurges.len() < self.unpurges.capacity())
+                {
+                    self.unpurges.push(Unpurge {
+                        group,
+                        waiter: None,
+                    });
+                    self.set_unpurge_queued(group, true);
+                }
+                continue;
+            }
+            if self.is_unpurge_queued(group) {
+                continue;
+            }
+            if self.unpurges.len() < self.unpurges.capacity() {
+                self.unpurges.push(Unpurge {
+                    group,
+                    waiter: Some((slot, 0)),
+                });
+                self.set_unpurge_queued(group, true);
+                last_queued = Some(self.unpurges.len() - 1);
+            } else {
+                overflow = true;
+            }
+        }
+        if let Some(idx) = last_queued {
+            let id = self.next_async_id();
+            if let Some(entry) = self.unpurges.get_mut(idx) {
+                entry.waiter = Some((slot, id));
+            }
+            return id;
+        }
+        self.start_async(if overflow { Exit::Failed } else { Exit::Done })
     }
 
     /// Purges `group` (KSP `purge_group(g, 0)`): stops active voices of `group`,
@@ -188,7 +258,8 @@ impl Engine {
             g.purged = true;
         }
         let fade = self.fade_frames();
-        for i in 0..self.voices.len() {
+        let live_end = self.live_end.min(self.voices.len());
+        for i in 0..live_end {
             let in_group = self.voices.get(i).is_some_and(|s| {
                 s.voice.is_active()
                     && self
@@ -203,6 +274,9 @@ impl Engine {
         }
         self.unpurges
             .retain(|u| u.group != group || u.waiter.is_some());
+        if !self.unpurges.iter().any(|u| u.group == group) {
+            self.set_unpurge_queued(group, false);
+        }
         if self.building {
             // Scripts that select a kit in `on persistence_changed` commonly
             // purge every group and then unpurge the selected ones. A resident
@@ -235,6 +309,73 @@ impl Engine {
         id
     }
 
+    /// Purges every group (`purge_group($ALL_GROUPS, 0)`), stealing active voices
+    /// once and batching runtime evictions under a single async id.
+    pub(crate) fn purge_all(&mut self) -> i32 {
+        for g in &mut self.groups {
+            g.purged = true;
+        }
+        let fade = self.fade_frames();
+        let live_end = self.live_end.min(self.voices.len());
+        for i in 0..live_end {
+            if self.voices.get(i).is_some_and(|s| s.voice.is_active()) {
+                self.steal(i, fade);
+            }
+        }
+        self.unpurges.retain(|u| u.waiter.is_some());
+        self.unpurge_queued.fill(false);
+        for u in &self.unpurges {
+            if let Some(slot) = self.unpurge_queued.get_mut(u.group as usize) {
+                *slot = true;
+            }
+        }
+        if self.building {
+            let selecting = self
+                .running
+                .context
+                .is_some_and(|c| c.kind() == crate::script::Kind::PersistenceChanged);
+            for gi in 0..self.groups.len() {
+                let Ok(group) = u32::try_from(gi) else {
+                    break;
+                };
+                let in_dormant = self.plan.dormant.iter().any(|d| d.group == group);
+                if !(selecting && !in_dormant && !self.is_group_evicted(group)) {
+                    evict_group_from_plan(Arc::make_mut(&mut self.plan), group);
+                    self.set_group_evicted(group, true);
+                }
+            }
+            return self.start_async(Exit::Done);
+        }
+        let slot = self.running.slot;
+        let mut last_queued: Option<usize> = None;
+        let mut overflow = false;
+        for gi in 0..self.groups.len() {
+            let Ok(group) = u32::try_from(gi) else {
+                break;
+            };
+            if self.is_group_evicted(group) || self.purges.iter().any(|p| p.group == group) {
+                continue;
+            }
+            if self.purges.len() < self.purges.capacity() {
+                self.purges.push(Purge {
+                    group,
+                    waiter: Some((slot, 0)),
+                });
+                last_queued = Some(self.purges.len() - 1);
+            } else {
+                overflow = true;
+            }
+        }
+        if let Some(idx) = last_queued {
+            let id = self.next_async_id();
+            if let Some(entry) = self.purges.get_mut(idx) {
+                entry.waiter = Some((slot, id));
+            }
+            return id;
+        }
+        self.start_async(if overflow { Exit::Failed } else { Exit::Done })
+    }
+
     /// Returns whether any voice belonging to `group` is still active or fading.
     fn has_active_group_voices(&self, group: u32) -> bool {
         self.voices.iter().take(self.live_end).any(|s| {
@@ -259,7 +400,9 @@ impl Engine {
             if f(p) {
                 return false;
             }
-            if let Some((script, id)) = p.waiter {
+            if let Some((script, id)) = p.waiter
+                && id > 0
+            {
                 self.queue_async(script, id, Exit::Failed);
             }
             false
@@ -292,28 +435,27 @@ impl Engine {
                 g.purged = true;
             }
         }
-        if let Some((script, id)) = p.waiter {
+        if let Some((script, id)) = p.waiter
+            && id > 0
+        {
             self.queue_async(script, id, Exit::from(took));
         }
     }
 
-    /// Hands each waiting un-purge to `f`; one it cannot take fails its
-    /// async, or, when no script waits on it, is offered again next block.
+    /// Hands each waiting un-purge to `f`; any item `f` cannot take yet
+    /// (for example because the RT->host ring is temporarily full during a
+    /// large `purge_group($ALL_GROUPS, 1)` burst) stays queued and is offered
+    /// again on the next block so script waiters complete instead of failing.
     /// Audio thread, between blocks.
     pub fn drain_unpurges(&mut self, mut f: impl FnMut(Unpurge) -> bool) {
         let mut waiting = std::mem::take(&mut self.unpurges);
-        waiting.retain(|&u| {
-            if f(u) {
-                return false;
+        waiting.retain(|&u| !f(u));
+        self.unpurge_queued.fill(false);
+        for u in &waiting {
+            if let Some(slot) = self.unpurge_queued.get_mut(u.group as usize) {
+                *slot = true;
             }
-            match u.waiter {
-                None => true,
-                Some((script, id)) => {
-                    self.queue_async(script, id, Exit::Failed);
-                    false
-                }
-            }
-        });
+        }
         self.unpurges = waiting;
     }
 
@@ -330,7 +472,9 @@ impl Engine {
         if took && let Some(g) = self.groups.get_mut(u.group as usize) {
             g.purged = false;
         }
-        self.queue_async(script, id, Exit::from(took));
+        if id > 0 {
+            self.queue_async(script, id, Exit::from(took));
+        }
     }
 
     pub(crate) fn set_zone_par(&mut self, zone: u32, par: ZonePar, value: i32) -> i32 {

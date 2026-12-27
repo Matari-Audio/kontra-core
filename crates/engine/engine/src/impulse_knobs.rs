@@ -77,7 +77,7 @@ impl Engine {
 
     /// The setting impulse knob `knob` holds at the slot.
     pub(crate) fn impulse_knob(
-        &mut self,
+        &self,
         knob: ir::ImpulseKnob,
         slot: i32,
         generic: i32,
@@ -89,11 +89,7 @@ impl Engine {
     /// The convolution at `slot` of the `generic` rack: its response's index
     /// in the plan's responses (`None` when they do not hold it) and how it
     /// is prepared, as last asked for, else as it plays.
-    pub(crate) fn playing(
-        &mut self,
-        slot: i32,
-        generic: i32,
-    ) -> Option<(Option<u16>, ir::Impulse)> {
+    pub(crate) fn playing(&self, slot: i32, generic: i32) -> Option<(Option<u16>, ir::Impulse)> {
         let pending = self.wanted.iter().find(|p| (p.0, p.1) == (slot, generic));
         if let Some(&(_, _, found, law)) = pending {
             return Some((Some(found), law));
@@ -101,7 +97,7 @@ impl Engine {
         let &ir::Effect {
             kind: ir::EffectKind::Convolution { impulse },
             ..
-        } = self.effect_mut(-1, slot, generic).map(|e| &*e)?
+        } = self.effect_ref(-1, slot, generic)?
         else {
             return None;
         };
@@ -123,15 +119,38 @@ impl Engine {
     pub(crate) fn prepare_wanted(&mut self) {
         let plan = Arc::clone(&self.plan);
         for (slot, generic, found, law) in std::mem::take(&mut self.wanted) {
-            let Some((name, sample)) = plan.responses.get(usize::from(found)) else {
-                continue;
-            };
-            let known = (self.loaded.iter()).position(|(n, l, _)| n == name && *l == law);
+            let owned_sample;
+            let (name, sample): (String, &ir::Sample) =
+                if let Some(raw) = crate::fx_types::read_disk_ir_name(found) {
+                    match crate::racks::locate_ir_sample(&plan.responses, &raw, self.script()) {
+                        Ok(fi) => match plan.responses.get(fi) {
+                            Some((n, s)) => (n.clone(), s),
+                            None => continue,
+                        },
+                        Err(Some(path)) => match path
+                            .to_str()
+                            .and_then(|p| Some((p.to_lowercase(), crate::zone_edits::describe(p)?)))
+                        {
+                            Some((k, s)) => {
+                                owned_sample = s;
+                                (k, &owned_sample)
+                            }
+                            None => continue,
+                        },
+                        Err(None) => continue,
+                    }
+                } else {
+                    match plan.responses.get(usize::from(found)) {
+                        Some((n, s)) => (n.clone(), s),
+                        None => continue,
+                    }
+                };
+            let known = (self.loaded.iter()).position(|(n, l, _)| *n == name && *l == law);
             let j = match known {
                 Some(j) => j,
                 None => match crate::response(sample, &law, self.rate) {
                     Ok(r) => {
-                        self.loaded.push((name.clone(), law, r));
+                        self.loaded.push((name, law, r));
                         self.loaded.len() - 1
                     }
                     Err(_) => continue,

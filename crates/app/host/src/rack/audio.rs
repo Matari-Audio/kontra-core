@@ -2872,7 +2872,9 @@ fn script_fingerprint(engine: &Engine) -> u64 {
         .script_starts
         .wrapping_add(s.script_resumes.wrapping_mul(31))
         .wrapping_add(s.script_turns.wrapping_mul(131))
-        .wrapping_add(s.messages.wrapping_mul(1009));
+        .wrapping_add(s.messages.wrapping_mul(1009))
+        ^ (u64::from(engine.komplete_ui_generation()) << 32)
+        ^ u64::from(engine.native_ui_generation());
     for slot in 0..8u8 {
         if let Some(vm) = engine.vm(slot) {
             h = h.wrapping_mul(1_099_511_628_211) ^ u64::from(vm.runs());
@@ -2907,6 +2909,8 @@ fn ui_state_fingerprint(engine: &Engine) -> u64 {
     let mut h = FNV_OFFSET;
     mix(&mut h, engine.stats().messages);
     mix_bytes(&mut h, engine.last_message().as_bytes());
+    mix(&mut h, u64::from(engine.komplete_ui_generation()));
+    mix(&mut h, u64::from(engine.native_ui_generation()));
     mix(&mut h, u64::from(engine.key_pressed_support()));
     mix(&mut h, engine.key_ranges().len() as u64);
     for k in engine.keys() {
@@ -2937,6 +2941,15 @@ fn ui_state_fingerprint(engine: &Engine) -> u64 {
             mix(&mut h, rev);
             mix(&mut h, geom_rev);
             mix(&mut h, page_rev);
+            let faults = vm.faults();
+            mix(&mut h, faults.bad_code);
+            mix(&mut h, faults.out_of_range);
+            mix(&mut h, faults.divide_by_zero);
+            mix(&mut h, faults.loop_limits);
+            mix(&mut h, faults.stack_overflow);
+            mix(&mut h, faults.no_coroutine);
+            mix(&mut h, faults.texts_cut);
+            mix_bytes(&mut h, faults.last_error.as_str().as_bytes());
         }
         let controls = &script.controls;
         for n in 0..controls.cells.len() {
@@ -3841,5 +3854,57 @@ end on
             "deferred engine must flush once ring has room"
         );
         assert_eq!(audio.dropped, 0);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn ui_state_fingerprint_detects_runtime_script_faults_without_ui_control_changes() {
+        use crate::rack::{Rack, Store, StoreConfig, ir};
+        use std::sync::atomic::Ordering;
+
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let (mut rack, mut audio) = Rack::new(48_000, store, 256);
+        let mut inst = ir::Instrument {
+            name: "FaultTest".into(),
+            ..ir::Instrument::DEFAULT
+        };
+        inst.scripts.push(ir::Script {
+            name: "faulty".into(),
+            slot: 0,
+            dialect: ir::Dialect::Ksp,
+            source: "on init
+                declare $x := 0
+                set_listener($NI_SIGNAL_TIMER_MS, 5000)
+            end on
+            on listener
+                $x := 1 / 0
+            end on"
+                .into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        });
+        rack.load_ir(0, inst, None).expect("load_ir");
+        rack.tick();
+        audio.process(256, &[]);
+        let ep0 = rack.channels.ui_epochs[0].load(Ordering::Acquire);
+        for _ in 0..8 {
+            audio.process(256, &[]);
+            rack.tick();
+        }
+        let ep1 = rack.channels.ui_epochs[0].load(Ordering::Acquire);
+        assert!(
+            ep1 > ep0,
+            "runtime divide-by-zero fault must bump ui_epochs so View refreshes Report faults"
+        );
+        let faults = rack.part_runtime_faults(0);
+        assert!(
+            faults.iter().any(|(_, _, f)| f.divide_by_zero > 0),
+            "rack.part_runtime_faults(0) must surface the live divide_by_zero fault: {faults:?}"
+        );
     }
 }

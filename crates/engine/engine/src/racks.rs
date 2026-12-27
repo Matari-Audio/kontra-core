@@ -8,7 +8,7 @@ pub(crate) use kontra_effects::processors::{Dsp, Responses, convolver, processor
 use kontra_ir as ir;
 pub use kontra_racks::bus::PreparedRacks;
 pub(crate) use kontra_racks::bus::{
-    PreparedGroupRacks, cache_response, independent_active_bus_mask, install_convolver,
+    PreparedGroupRacks, cache_response, find_plan_response, independent_active_bus_mask,
     locate_ir_sample, mark_active_buses, sanitize_stems, sanitize_stereo,
 };
 pub(crate) use kontra_racks::rack::{Live, Rack};
@@ -76,6 +76,15 @@ impl Engine {
         std::mem::swap(&mut self.group_chain, &mut g.built.group_chain);
         std::mem::swap(&mut self.group_private, &mut g.built.group_private);
         std::mem::swap(&mut self.group_moved, &mut g.built.group_moved);
+        std::mem::swap(&mut self.moved_groups, &mut g.built.moved_groups);
+        std::mem::swap(&mut self.group_owned_off, &mut g.built.group_owned_off);
+        std::mem::swap(
+            &mut self.group_owned_chains,
+            &mut g.built.group_owned_chains,
+        );
+        std::mem::swap(&mut self.awake_chains, &mut g.built.awake_chains);
+        std::mem::swap(&mut self.chain_awake, &mut g.built.chain_awake);
+        self.groups_moved = false;
         for gi in 0..self.groups.len() {
             if !g.mutated.iter().any(|(m, _)| *m == gi)
                 && self
@@ -130,15 +139,27 @@ impl Engine {
 
 impl Engine {
     /// Loads a library or file impulse response into convolution `(slot, generic)`.
+    /// After `on init` (`!init`), both plan responses and external disk IR paths are
+    /// dispatched asynchronously via [`crate::EffectRequest`] so the audio thread
+    /// never performs filesystem I/O, resampling, or FFT convolver construction.
     pub(crate) fn load_ir_sample(&mut self, name: &str, slot: i32, generic: i32) -> Option<i32> {
         let plan = Arc::clone(&self.plan);
         let init = self.building || self.running.is(crate::script::Kind::Init);
         let (playing, law) = self.playing(slot, generic)?;
+        if !init {
+            if let Some(fi) = find_plan_response(&plan.responses, name) {
+                if playing.map(usize::from) == Some(fi) && !self.pending(slot, generic) {
+                    return Some(0);
+                }
+                return self.ask(slot, generic, u16::try_from(fi).ok()?, law);
+            }
+            let handle = crate::fx_types::stage_disk_ir_name(name)?;
+            return self.ask(slot, generic, handle, law);
+        }
         let (key, disk, fi) = match locate_ir_sample(&plan.responses, name, self.script()) {
             Ok(fi) if playing.map(usize::from) == Some(fi) && !self.pending(slot, generic) => {
                 return Some(0);
             }
-            Ok(fi) if !init => return self.ask(slot, generic, u16::try_from(fi).ok()?, law),
             Ok(fi) => (plan.responses.get(fi)?.0.clone(), None, Some(fi)),
             Err(Some(path)) => (path.to_str()?.to_lowercase(), Some(path), None),
             Err(None) => return None,
@@ -164,20 +185,9 @@ impl Engine {
             },
         )?;
         let impulse = u16::try_from(self.plan.impulses.len() + idx).ok()?;
-        let eff = {
-            let e = self.effect_mut(-1, slot, generic)?;
-            e.kind = ir::EffectKind::Convolution { impulse };
-            e.clone()
-        };
-        if init || fi.is_some() {
-            return Some(0);
-        }
-        let at = crate::knobs::rack_at(-1, generic)?;
-        let resp = self.loaded.get(idx)?.2.clone();
-        if let Some((rack, ri)) = self.rack_slot(at, u8::try_from(slot).ok()?) {
-            install_convolver(rack, ri, eff, &resp, at == ir::RackAt::Sends);
-        }
-        Some(self.start_async(crate::queue::Exit::Done))
+        let e = self.effect_mut(-1, slot, generic)?;
+        e.kind = ir::EffectKind::Convolution { impulse };
+        Some(0)
     }
 
     pub(crate) fn rebuild_racks(&mut self) {

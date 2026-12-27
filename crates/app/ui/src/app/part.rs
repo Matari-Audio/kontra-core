@@ -2,7 +2,8 @@
 
 use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
-    CONTROL, HAIR, Icon, SPACE, TEXT, TIGHT, a11y_button, activated, edges, note_name, part_color,
+    CONTROL, HAIR, Icon, SPACE, TEXT, TIGHT, a11y_button, activated, edges, htight, note_name,
+    part_color, tab,
 };
 use kontra_protocol::edit::EditorPillar;
 use kontra_protocol::mixer::MixerStrip;
@@ -318,8 +319,53 @@ pub(super) fn view(
                 .map_or((0., 0.), |p| (p.size.width, p.shown_height()));
             let page_index = face.gesture.sync_index(n, &face.tree, PageRef(0));
             let drums = drum_menus(&face.tree, &page_index.tray_menus);
+            let perf_strip = p.health_summary.as_mut().and_then(|health| {
+                if health.perf_slots.len() <= 1 {
+                    return None;
+                }
+                let mut picked = None;
+                let mut slot_tabs = Vec::with_capacity(health.perf_slots.len());
+                for (slot, label) in &health.perf_slots {
+                    let display = if label.is_empty() {
+                        format!("Script {}", slot + 1)
+                    } else {
+                        label.clone()
+                    };
+                    let r = tab(
+                        ui,
+                        format!("part-{n}-perf-slot-{slot}"),
+                        &display,
+                        *slot == health.active_perf_slot,
+                    );
+                    if r.changed {
+                        picked = Some(*slot);
+                    }
+                    slot_tabs.push(r.el);
+                }
+                if let Some(slot) = picked {
+                    health.active_perf_slot = slot;
+                    out.push(Action::SelectPerfSlot(n, slot));
+                }
+                let bar_h = CONTROL + TIGHT;
+                Some(
+                    ui::region(
+                        &t,
+                        Plane::Sidebar,
+                        htight(slot_tabs).pad((SPACE, 0.)).h(bar_h),
+                    )
+                    .h(bar_h)
+                    .w(Len::Pct(100.))
+                    .shrink(0)
+                    .id(format!("part-{n}-perf-slots")),
+                )
+            });
+            let perf_strip_h = if perf_strip.is_some() {
+                CONTROL + TIGHT + HAIR
+            } else {
+                0.
+            };
             let dock_h = if drums.is_empty() { 0. } else { DOCK_H + HAIR };
-            let below = room.1 - f64::from(pad.0[0] + pad.0[2] + dock_h);
+            let below = room.1 - f64::from(pad.0[0] + pad.0[2] + dock_h + perf_strip_h);
             let room = (room.0, below.max(0.));
             let raw_dpr = ui.viewport().ui_scale();
             let dpr = if raw_dpr.is_finite() && raw_dpr > 0.0 {
@@ -548,9 +594,11 @@ pub(super) fn view(
                 }
             };
             let stage = ui::region(&t, Plane::Stage, face_body.pad(pad));
-            match dock {
-                Some(dock) => ui::down(&t, [stage, dock]),
-                None => stage,
+            match (perf_strip, dock) {
+                (Some(strip), Some(dock)) => ui::down(&t, [strip, stage, dock]),
+                (Some(strip), None) => ui::down(&t, [strip, stage]),
+                (None, Some(dock)) => ui::down(&t, [stage, dock]),
+                (None, None) => stage,
             }
         }
         (Stage::Edit, _) => super::editor::view(ui, p, n, room.1 as f32, v, out),

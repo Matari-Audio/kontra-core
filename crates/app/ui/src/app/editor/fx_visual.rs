@@ -486,7 +486,14 @@ impl Editor<'_, '_> {
                 self.local.band = b;
             }
             if let Some(q) = q {
-                let turned = self.ui.wheel_over(format!("{}-n-{name}", self.face.id)).y;
+                let node_id = format!("{}-n-{name}", self.face.id);
+                // The node uses an inner `.scroll_y()` wheel trap so the outer FX page stays
+                // still, which marks `wheel_consumed_by_scroll`; read raw `wheel()` when hovered.
+                let turned = if self.ui.hovered(node_id.as_str()) {
+                    self.ui.wheel().y
+                } else {
+                    0.0
+                };
                 if turned != 0.0 {
                     self.local.band = b;
                     let notches = turned / morf_kit::behavior::Event::WHEEL_NOTCH;

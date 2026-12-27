@@ -41,11 +41,136 @@ pub struct Error {
 /// tools (xtask debt) that skip string contents.
 const LB: &str = "\u{7b}";
 const RB: &str = "\u{7d}";
+const LBRACE: u8 = 0x7b;
+const RBRACE: u8 = 0x7d;
 
 const KEYWORDS: [&str; 21] = [
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
     "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
+
+/// Length of a Lua long bracket (`[[...]]`, `[==[...]==]`) starting at `at`.
+fn long_bracket_len(src: &str, at: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(at) != Some(&b'[') {
+        return None;
+    }
+    let eq = b.get(at + 1..)?.iter().take_while(|&&c| c == b'=').count();
+    (b.get(at + 1 + eq) == Some(&b'[')).then_some(())?;
+    let close = format!("]{}]", "=".repeat(eq));
+    let body = src.get(at + 2 + eq..)?;
+    Some(2 + eq + body.find(&close)? + close.len())
+}
+
+/// Scans a Luau backtick interpolated string (`` `foo {expr}` ``) starting at
+/// `start`, returning the byte offset immediately after the closing backtick.
+fn scan_interpolated_string(
+    src: &str,
+    start: usize,
+    first_line: u32,
+    nesting: u8,
+) -> Result<usize, Error> {
+    const MAX_NESTING: u8 = 32;
+    let err = |line, msg: &str| Error {
+        line,
+        message: msg.to_owned(),
+    };
+    if nesting >= MAX_NESTING {
+        return Err(err(first_line, "interpolated string nesting too deep"));
+    }
+    let b = src.as_bytes();
+    let mut i = start + 1;
+    let mut line = first_line;
+    loop {
+        match b.get(i) {
+            None | Some(b'\n') => return Err(err(first_line, "unfinished string")),
+            Some(b'\\') => {
+                let Some(&next) = b.get(i + 1) else {
+                    return Err(err(first_line, "unfinished string"));
+                };
+                if next == b'\n' {
+                    line += 1;
+                }
+                i += 2;
+            }
+            Some(b'`') => return Ok(i + 1),
+            Some(&LBRACE) => {
+                i += 1;
+                let mut depth = 1u32;
+                while depth > 0 {
+                    match b.get(i) {
+                        None => return Err(err(first_line, "unfinished string")),
+                        Some(b'\n') => {
+                            line += 1;
+                            i += 1;
+                        }
+                        Some(&LBRACE) => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        Some(&RBRACE) => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        Some(&q @ (b'"' | b'\'')) => {
+                            i += 1;
+                            loop {
+                                match b.get(i) {
+                                    None | Some(b'\n') => {
+                                        return Err(err(line, "unfinished string"));
+                                    }
+                                    Some(b'\\') => {
+                                        if b.get(i + 1) == Some(&b'\n') {
+                                            line += 1;
+                                        }
+                                        i += 2;
+                                    }
+                                    Some(&c) if c == q => break,
+                                    Some(_) => i += 1,
+                                }
+                            }
+                            i += 1;
+                        }
+                        Some(b'`') => {
+                            let end = scan_interpolated_string(src, i, line, nesting + 1)?;
+                            line += src
+                                .get(i..end)
+                                .map_or(0, |s| s.matches('\n').count() as u32);
+                            i = end;
+                        }
+                        Some(b'[')
+                            if matches!(b.get(i + 1), Some(b'[' | b'='))
+                                && long_bracket_len(src, i).is_some() =>
+                        {
+                            let len = long_bracket_len(src, i).unwrap_or(1);
+                            line += src
+                                .get(i..i + len)
+                                .map_or(0, |s| s.matches('\n').count() as u32);
+                            i += len;
+                        }
+                        Some(b'-') if b.get(i + 1) == Some(&b'-') => {
+                            let end = if b.get(i + 2) == Some(&b'[')
+                                && let Some(len) = long_bracket_len(src, i + 2)
+                            {
+                                i + 2 + len
+                            } else {
+                                src.get(i..)
+                                    .and_then(|s| s.find('\n'))
+                                    .map_or(b.len(), |n| i + n)
+                            };
+                            line += src
+                                .get(i..end)
+                                .map_or(0, |s| s.matches('\n').count() as u32);
+                            i = end;
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+            }
+            Some(_) => i += 1,
+        }
+    }
+}
 
 fn tokens(src: &str) -> Result<Vec<Token>, Error> {
     let b = src.as_bytes();
@@ -111,7 +236,10 @@ fn tokens(src: &str) -> Result<Vec<Token>, Error> {
                 i += 1;
                 Kind::Str
             }
-            b'`' => return Err(error(line, "interpolated strings are not supported")),
+            b'`' => {
+                i = scan_interpolated_string(src, i, first, 0)?;
+                Kind::Str
+            }
             c if c.is_ascii_digit()
                 || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) =>
             {
@@ -395,5 +523,27 @@ mod tests {
         let err = transform("local a = 1\nreturn @ 3").unwrap_err();
         assert_eq!(err.line, 2);
         assert_eq!(transform("@A{ x = (1 }").unwrap_err().line, 1);
+    }
+
+    #[test]
+    fn luau_backtick_interpolated_strings_transform_cleanly() {
+        let src = "@ui.Text {\n text = `Hello {name} ({1 + 2})`\n color = `rgb({t[\"r\"]}, {f({ a = 1 })})`\n}";
+        let out = transform(src).expect("backtick strings must transform");
+        assert_eq!(
+            squash(&out),
+            squash(
+                r#"__nui(ui.Text, { text = `Hello {name} ({1 + 2})` , color = `rgb({t["r"]}, {f({ a = 1 })})` })"#
+            )
+        );
+        // Nested backticks and escaped backticks/braces work too.
+        let nested = r#"local s = `outer \{ {`inner {x}`} \` `"#;
+        assert_eq!(transform(nested).expect("nested backticks"), nested);
+        // Unterminated backtick string reports an error on its line.
+        assert_eq!(
+            transform("local a = 1\nlocal s = `unterminated")
+                .unwrap_err()
+                .line,
+            2
+        );
     }
 }

@@ -248,7 +248,12 @@ impl PageIndex {
             self.hosts.push(host);
             self.host_rel_rects.push(rel);
             let is_scroll = w.viewport.is_some();
-            let is_clip = matches!(w.kind, Kind::Panel) && raw.width > 0. && raw.height > 0.;
+            // KSP / `.nckp` faces use `ZOrder::Global` where `ui_panel` never clips
+            // children and children participate directly in global `draw_order` / `Z_LAYER`.
+            let is_clip = tree.z_order != model::ZOrder::Global
+                && matches!(w.kind, Kind::Panel)
+                && raw.width > 0.
+                && raw.height > 0.;
             if is_scroll || is_clip {
                 clip_panels.insert(n);
             }

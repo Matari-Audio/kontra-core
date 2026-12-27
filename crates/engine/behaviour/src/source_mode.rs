@@ -710,6 +710,9 @@ fn apply_to_voice_ex(
         return;
     }
     voice.set_linear_interp(false);
+    if cfg.hqi == HqiMode::Perfect {
+        let _ = lanczos4_lut();
+    }
     if let Some((_, f, u)) = voice.source_hook_mut() {
         let init = (u[2] & (1 << 26)) != 0;
         write_cfg(&cfg, f, u, init);
@@ -851,9 +854,50 @@ fn render_hook(
     }
 }
 
-/// 8-point Lanczos-4 windowed sinc interpolation (`k = -3..=4`) for upsampling
-/// and unity-rate fractional shifts; downsampling (`step > 1.0`) delegates to
-/// `kontra_voice::resample_frame`'s anti-aliased Kaiser-windowed `SincBank`.
+/// Phase density of the precomputed polyphase Lanczos-4 (8-tap) LUT.
+/// 512 phases + 1 guard row (`513 × 8 × 4 = 16.4 KB`, fits in L1D) with linear
+/// phase interpolation matches the exact `f64` Lanczos-4 oracle to `< 1e-5`.
+const LANCZOS4_PHASES: usize = 512;
+
+static LANCZOS4_LUT: std::sync::OnceLock<[[f32; 8]; LANCZOS4_PHASES + 1]> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn lanczos4_lut() -> &'static [[f32; 8]; LANCZOS4_PHASES + 1] {
+    LANCZOS4_LUT.get_or_init(|| {
+        std::array::from_fn(|p| {
+            let frac = p as f64 / LANCZOS4_PHASES as f64;
+            let mut weights = [0.0f64; 8];
+            let mut w_sum = 0.0f64;
+            for (t, dst) in weights.iter_mut().enumerate() {
+                let k = t as i64 - 3;
+                let dist = k as f64 - frac;
+                let w = if dist.abs() < 1e-12 {
+                    1.0
+                } else if dist.abs() >= 4.0 {
+                    0.0
+                } else {
+                    let arg = PI * dist;
+                    let win_arg = arg * 0.25;
+                    (arg.sin() / arg) * (win_arg.sin() / win_arg)
+                };
+                *dst = w;
+                w_sum += w;
+            }
+            let inv = if w_sum.abs() > 1e-12 {
+                1.0 / w_sum
+            } else {
+                1.0
+            };
+            weights.map(|w| (w * inv) as f32)
+        })
+    })
+}
+
+/// 8-point Lanczos-4 windowed sinc interpolation (`k = -3..=4`) using a
+/// precomputed 512-phase polyphase LUT with linear phase interpolation for
+/// upsampling and unity-rate fractional shifts; downsampling (`step > 1.0`)
+/// delegates to `kontra_voice::resample_frame`'s anti-aliased `SincBank`.
 #[inline]
 fn read_perfect_sinc(buf: &[[f32; 2]], x: f64, step: f64) -> [f32; 2] {
     if buf.is_empty() || !x.is_finite() {
@@ -871,34 +915,38 @@ fn read_perfect_sinc(buf: &[[f32; 2]], x: f64, step: f64) -> [f32; 2] {
             .copied()
             .unwrap_or([0.0; 2]);
     }
-    let mut sum_l = 0.0f64;
-    let mut sum_r = 0.0f64;
-    let mut w_sum = 0.0f64;
-    for k in -3i64..=4i64 {
-        let dist = k as f64 - frac;
-        let w = if dist.abs() < 1e-9 {
-            1.0
-        } else if dist.abs() >= 4.0 {
-            0.0
-        } else {
-            let arg = PI * dist;
-            let win_arg = arg * 0.25;
-            (arg.sin() / arg) * (win_arg.sin() / win_arg)
-        };
-        let sample = usize::try_from(idx + k)
+    let lut = lanczos4_lut();
+    let scaled = frac * (LANCZOS4_PHASES as f64);
+    let p = (scaled as usize).min(LANCZOS4_PHASES - 1);
+    let alpha = (scaled - p as f64) as f32;
+    let (Some(w0), Some(w1)) = (lut.get(p), lut.get(p + 1)) else {
+        return read_linear(buf, x);
+    };
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
+    if idx >= 3
+        && let Some(samples) = buf
+            .get((idx as usize - 3)..)
+            .and_then(|s| s.first_chunk::<8>())
+    {
+        for ((s, &a), &b) in samples.iter().zip(w0).zip(w1) {
+            let w = a + (b - a) * alpha;
+            sum_l += s[0] * w;
+            sum_r += s[1] * w;
+        }
+        return [sum_l, sum_r];
+    }
+    for (t, (&a, &b)) in w0.iter().zip(w1).enumerate() {
+        let w = a + (b - a) * alpha;
+        if let Some(sample) = usize::try_from(idx + t as i64 - 3)
             .ok()
             .and_then(|i| buf.get(i))
-            .copied()
-            .unwrap_or([0.0; 2]);
-        sum_l += f64::from(sample[0]) * w;
-        sum_r += f64::from(sample[1]) * w;
-        w_sum += w;
+        {
+            sum_l += sample[0] * w;
+            sum_r += sample[1] * w;
+        }
     }
-    if w_sum.abs() > 1e-9 {
-        [(sum_l / w_sum) as f32, (sum_r / w_sum) as f32]
-    } else {
-        read_linear(buf, x)
-    }
+    [sum_l, sum_r]
 }
 
 /// Standard/streaming sampler playback with selectable interpolation quality:
@@ -968,23 +1016,26 @@ fn render_sampler_hqi(
     let mut rendered = 0usize;
     let mut ended = false;
     // A linear step ramp reaches its maximum at an endpoint. Keep both
-    // four-frame margins and two guard frames for fractional positions.
-    // A full scratch read would repeatedly decode the next compressed block
-    // and evict the current one from this voice's one-block cache.
-    let win = if cfg.hqi == HqiMode::Perfect {
-        win
+    // interpolation margins and guard frames for fractional positions so we
+    // never read past the current compressed block and evict this voice's
+    // one-block NCW decode cache.
+    let travel = out.len().saturating_sub(1) as f64;
+    let peak = step_start.max(step_start + step_inc * travel).max(0.0) * spd;
+    let margin = if cfg.hqi == HqiMode::Perfect && peak > 1.0 {
+        ((4.0 * peak).ceil() as usize + 6).min(win.len() / 4)
     } else {
-        let travel = out.len().saturating_sub(1) as f64;
-        let peak = step_start.max(step_start + step_inc * travel).max(0.0) * spd;
-        let needed = ((peak * travel).ceil() as usize).saturating_add(10).max(16);
-        let len = win.len().min(needed);
-        win.split_at_mut(len).0
+        4
     };
+    let needed = ((peak * travel).ceil() as usize)
+        .saturating_add(2 * margin + 2)
+        .max(16);
+    let len = win.len().min(needed);
+    let win = win.split_at_mut(len).0;
     let win_len = win.len() as i64;
     // Monotone playback needs only one bounds and loop decision per span.
     // Generate the positions by addition, preserving fractional pitch ramps
     // exactly even for long samples. The scalar path handles all boundaries.
-    if cfg.hqi != HqiMode::Perfect
+    if (cfg.hqi != HqiMode::Perfect || peak <= 1.0)
         && out.len() <= 64
         && pos < (1u64 << 52) as f64
         && pos >= region.start as f64
@@ -1017,17 +1068,25 @@ fn render_sampler_hqi(
             })
         {
             let missing = fill_window_looped(region, active_loop, client, mix, decoded, first, win);
-            if cfg.hqi == HqiMode::Standard {
-                for (frame, x) in out.iter_mut().zip(positions) {
-                    let i = x as usize;
-                    let t = (x - i as f64) as f32;
-                    if let Some([a, b]) = win.get(i..).and_then(|w| w.first_chunk::<2>()) {
-                        *frame = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            match cfg.hqi {
+                HqiMode::Standard => {
+                    for (frame, x) in out.iter_mut().zip(positions) {
+                        let i = x as usize;
+                        let t = (x - i as f64) as f32;
+                        if let Some([a, b]) = win.get(i..).and_then(|w| w.first_chunk::<2>()) {
+                            *frame = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                        }
                     }
                 }
-            } else {
-                for (frame, x) in out.iter_mut().zip(positions) {
-                    *frame = kontra_voice::resample_frame(win, x, None);
+                HqiMode::High => {
+                    for (frame, x) in out.iter_mut().zip(positions) {
+                        *frame = kontra_voice::resample_frame(win, x, None);
+                    }
+                }
+                HqiMode::Perfect => {
+                    for (frame, x) in out.iter_mut().zip(positions) {
+                        *frame = read_perfect_sinc(win, x, 1.0);
+                    }
                 }
             }
             d[0] = next;
@@ -1525,6 +1584,77 @@ mod window_tests {
                 assert!((spec.tempo_bpm - 180.0).abs() < 1e-6);
             }
             other => panic!("expected BeatMachine spec, got {other:?}"),
+        }
+    }
+
+    /// Exact f64 Lanczos-4 differential oracle for `read_perfect_sinc`.
+    fn oracle_lanczos4_f64(buf: &[[f32; 2]], x: f64) -> [f32; 2] {
+        let idx = x.floor() as i64;
+        let frac = x - idx as f64;
+        if frac.abs() < 1e-9 {
+            return usize::try_from(idx)
+                .ok()
+                .and_then(|i| buf.get(i))
+                .copied()
+                .unwrap_or([0.0; 2]);
+        }
+        let (mut sum_l, mut sum_r, mut w_sum) = (0.0f64, 0.0f64, 0.0f64);
+        for k in -3i64..=4i64 {
+            let dist = k as f64 - frac;
+            let w = if dist.abs() < 1e-9 {
+                1.0
+            } else if dist.abs() >= 4.0 {
+                0.0
+            } else {
+                let arg = PI * dist;
+                let win_arg = arg * 0.25;
+                (arg.sin() / arg) * (win_arg.sin() / win_arg)
+            };
+            let s = usize::try_from(idx + k)
+                .ok()
+                .and_then(|i| buf.get(i))
+                .copied()
+                .unwrap_or([0.0; 2]);
+            sum_l += f64::from(s[0]) * w;
+            sum_r += f64::from(s[1]) * w;
+            w_sum += w;
+        }
+        [(sum_l / w_sum) as f32, (sum_r / w_sum) as f32]
+    }
+
+    #[test]
+    fn perfect_sinc_lut_matches_f64_lanczos4_oracle_across_ratios() {
+        let buf: Vec<[f32; 2]> = (0..512)
+            .map(|i| {
+                let t = i as f64;
+                let l = (0.17 * t).sin() * 0.6 + (0.43 * t + 0.3).cos() * 0.35;
+                let r = (0.29 * t + 1.1).sin() * 0.5 + (0.11 * t).cos() * 0.45;
+                [l as f32, r as f32]
+            })
+            .collect();
+        for step in [0.5_f64, 0.73, 1.0, 1.37] {
+            let mut max_err = 0.0f32;
+            let mut pos = 12.137_f64;
+            for _ in 0..256 {
+                let got = read_perfect_sinc(&buf, pos, step);
+                assert!(got[0].is_finite() && got[1].is_finite());
+                if step <= 1.0 {
+                    let want = oracle_lanczos4_f64(&buf, pos);
+                    max_err = max_err
+                        .max((got[0] - want[0]).abs())
+                        .max((got[1] - want[1]).abs());
+                } else {
+                    let want = kontra_voice::resample_frame(&buf, pos, Some(step));
+                    max_err = max_err
+                        .max((got[0] - want[0]).abs())
+                        .max((got[1] - want[1]).abs());
+                }
+                pos += step;
+            }
+            assert!(
+                max_err < 1e-4,
+                "Lanczos-4 LUT max error {max_err} exceeded 1e-4 at step={step}"
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::{Engine, MAX_SPAN};
 use kontra_ir as ir;
-use kontra_racks::bus::build_chains_for;
+use kontra_racks::bus::build_chains_for_with_redirects;
 pub(crate) use kontra_racks::chain::{Chain, on_bus};
 
 const MAX_BATCH_STAGES: usize = 4;
@@ -154,6 +154,7 @@ macro_rules! mix_buf {
         match $kind {
             0 => $e.chains.get_mut($idx).and_then(|c| {
                 c.live = true;
+                mark_chain_awake(&mut $e.chain_awake, &mut $e.awake_chains, $idx);
                 c.mix.get_mut(..$len)
             }),
             1 => {
@@ -262,12 +263,24 @@ impl Engine {
         self.build_voice_racks();
         let guarded =
             kontra_racks::group_racks::groups_with_zone_pan_guard(&self.groups, &self.plan.zones);
-        let b = build_chains_for(
+        let has_redirect_output = self.plan.scripts.iter().any(|s| {
+            s.program.code.iter().any(|op| {
+                matches!(
+                    op,
+                    kontra_vm::Op::Host {
+                        action: kontra_vm::Action::RedirectOutput,
+                        ..
+                    }
+                )
+            })
+        });
+        let b = build_chains_for_with_redirects(
             &guarded,
             &self.voice_units,
             &self.plan.impulses,
             self.buses.len(),
             self.graph_groups(),
+            has_redirect_output,
             self.rate,
         );
         (
@@ -276,13 +289,24 @@ impl Engine {
             self.group_chain,
             self.group_private,
             self.group_moved,
+            self.moved_groups,
+            self.group_owned_off,
+            self.group_owned_chains,
+            self.awake_chains,
+            self.chain_awake,
         ) = (
             b.group_split,
             b.chains,
             b.group_chain,
             b.group_private,
             b.group_moved,
+            b.moved_groups,
+            b.group_owned_off,
+            b.group_owned_chains,
+            b.awake_chains,
+            b.chain_awake,
         );
+        self.groups_moved = false;
         let sparse_cap = (self.chains.len() + self.group_mix.len()).min(128);
         self.voice_pool_scratch.ensure_targets(
             self.buses.len().max(1),
@@ -293,7 +317,12 @@ impl Engine {
 
     pub(crate) fn group_written(&mut self, g: usize) {
         if let Some(moved) = self.group_moved.get_mut(g) {
-            *moved = true;
+            if !*moved {
+                *moved = true;
+                if self.moved_groups.len() < self.moved_groups.capacity() {
+                    self.moved_groups.push(g);
+                }
+            }
             self.groups_moved = true;
         }
     }
@@ -303,30 +332,42 @@ impl Engine {
             return;
         }
         let (rate, graph_groups) = (self.rate, self.graph_groups());
-        for (g, moved) in self.group_moved.iter_mut().enumerate() {
-            if !std::mem::take(moved) {
-                continue;
+        let mut idx = 0;
+        while idx < self.moved_groups.len() {
+            let Some(&g) = self.moved_groups.get(idx) else {
+                break;
+            };
+            idx += 1;
+            if let Some(flag) = self.group_moved.get_mut(g) {
+                *flag = false;
             }
             let Some(group) = self.groups.get(g) else {
                 continue;
             };
             let inserts = &group.inserts[..];
-            for chain in &mut self.chains {
-                if let Some((owner, rack)) = &mut chain.group
-                    && *owner == g
-                {
-                    for (slot, now) in rack.slots.iter_mut().zip(inserts) {
-                        if slot.is_some() {
-                            slot.clone_from(now);
+            let has_split = self.group_split.get(g).copied().flatten().is_some();
+            if let (Some(&start), Some(&end)) =
+                (self.group_owned_off.get(g), self.group_owned_off.get(g + 1))
+                && let Some(owned) = self.group_owned_chains.get(start as usize..end as usize)
+            {
+                for &ci in owned {
+                    if let Some(chain) = self.chains.get_mut(usize::from(ci)) {
+                        if let Some((owner, rack)) = &mut chain.group
+                            && *owner == g
+                        {
+                            for (slot, now) in rack.slots.iter_mut().zip(inserts) {
+                                if slot.is_some() {
+                                    slot.clone_from(now);
+                                }
+                            }
+                        }
+                        if has_split || graph_groups {
+                            chain.follow(inserts, rate);
                         }
                     }
                 }
             }
-            if self.group_split.get(g).copied().flatten().is_some() || graph_groups {
-                self.chains
-                    .iter_mut()
-                    .filter(|c| c.owner() == Some(g))
-                    .for_each(|c| c.follow(inserts, rate));
+            if has_split || graph_groups {
                 continue;
             }
             let (Some(private), Some(on)) = (
@@ -344,6 +385,7 @@ impl Engine {
             *on = Some(private);
             chain.follow(inserts, rate);
         }
+        self.moved_groups.clear();
     }
 
     pub(crate) fn render_span(&mut self, len: usize) {
@@ -594,6 +636,7 @@ impl Engine {
                     let dst = if kind == 0 {
                         self.chains.get_mut(idx).and_then(|ch| {
                             ch.live = true;
+                            mark_chain_awake(&mut self.chain_awake, &mut self.awake_chains, idx);
                             if private_bus != usize::MAX && ch.private {
                                 ch.bus = private_bus;
                             }
@@ -903,16 +946,30 @@ impl Engine {
             }
         }
         let (tempo, has_graph) = (self.tempo, self.graph_groups());
-        for chain in &mut self.chains {
+        let mut keep = 0usize;
+        let awake_len = self.awake_chains.len();
+        for pos in 0..awake_len {
+            let Some(&ci) = self.awake_chains.get(pos) else {
+                continue;
+            };
+            let Some(chain) = self.chains.get_mut(ci) else {
+                continue;
+            };
             if !chain.live && !chain.ringing {
-                match &mut chain.group {
-                    None => continue,
-                    Some((_, rack)) if rack.is_asleep() => {
-                        rack.tick_asleep(len);
-                        continue;
+                let asleep = match &mut chain.group {
+                    None => true,
+                    Some((_, rack)) => rack.is_asleep(),
+                };
+                if asleep {
+                    if let Some(flag) = self.chain_awake.get_mut(ci) {
+                        *flag = false;
                     }
-                    Some(_) => {}
+                    continue;
                 }
+            }
+            if let Some(dst) = self.awake_chains.get_mut(keep) {
+                *dst = ci;
+                keep += 1;
             }
             chain.live = false;
             chain.run(len);
@@ -972,6 +1029,7 @@ impl Engine {
             }
             mix.fill([0.0; 2]);
         }
+        self.awake_chains.truncate(keep);
     }
 
     pub(crate) fn graph_groups(&self) -> bool {
@@ -983,6 +1041,19 @@ impl Engine {
 pub(super) fn add_ns(slot: &mut u64, t: Option<std::time::Instant>) {
     if let Some(t) = t {
         *slot += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    }
+}
+
+/// Records `idx` in `awake_chains` once (zero heap allocations).
+#[inline]
+fn mark_chain_awake(chain_awake: &mut [bool], awake_chains: &mut Vec<usize>, idx: usize) {
+    if let Some(flag) = chain_awake.get_mut(idx)
+        && !*flag
+    {
+        *flag = true;
+        if awake_chains.len() < awake_chains.capacity() {
+            awake_chains.push(idx);
+        }
     }
 }
 

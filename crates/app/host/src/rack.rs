@@ -17,9 +17,12 @@ use kontra_protocol::{MAX_PARTS, MeterCells, Ring, StatCells, Stats};
 pub use kontra_stream::{Store, StoreConfig, StreamStats};
 use kontra_ui_model::UiModifiers;
 
+pub use crate::instrument::{PartLoadSummary, ScriptSlotStatus};
 use crate::persist::Capture;
 use crate::view::Interfaces;
 pub(crate) use files::DiskFiles;
+#[cfg(feature = "compat")]
+pub(crate) use files::data_folder;
 pub use files::user_saves;
 pub use picks::Pick;
 
@@ -314,6 +317,7 @@ pub struct Channels {
 pub struct Part {
     pub path: Option<PathBuf>,
     pub source: Option<PathBuf>,
+    pub preferred_container: Option<String>,
     pub recall: kontra_engine::Recall,
     pub name: String,
     pub diagnostics: Vec<ir::Diagnostic>,
@@ -435,20 +439,54 @@ fn format_diagnostic(part: usize, name: &str, d: &ir::Diagnostic) -> String {
     }
 }
 
-/// What the rack keeps to save a part's scripts.
+/// What the rack keeps to save a part's scripts and report honest health telemetry.
 #[derive(Default)]
 pub struct ScriptState {
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
     pub slots: Vec<usize>,
+    /// Per-script-slot load & compile status (includes both compiled and failed scripts).
+    pub statuses: Vec<ScriptSlotStatus>,
+    /// Honest load summary counters (format, groups, translated vs prepared zones, missing samples).
+    pub load_summary: Option<PartLoadSummary>,
+    /// Latest runtime VM faults per compiled script slot `(slot, name, faults)`.
+    pub runtime_faults: Vec<(usize, String, kontra_engine::Faults)>,
+    /// Deduplicated missing `.nka`/`.mid` file lookups recorded by [`DiskFiles`].
+    pub missing_files: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Shared Kontakt resource container for off-RT `.nkr` array/MIDI fallback reads.
+    #[cfg(feature = "compat")]
+    pub(crate) resources: Option<Arc<std::sync::Mutex<kontra_format_kontakt::Resources>>>,
+    /// Pre-allocated fault-polling frame for scripted parts that have no UI [`crate::view::View`].
+    faults_frame: Option<Box<crate::view::LookFrame>>,
     generation: u64,
     latest: Option<Box<Capture>>,
     spare: Option<Box<Capture>>,
     asked: bool,
     look_needed: bool,
+    play_follow_up: bool,
     ui_epoch_seen: u64,
     capture_needed: bool,
     persist_epoch_seen: u64,
+}
+
+fn update_runtime_faults(script: &mut ScriptState, latest: &[Option<kontra_engine::Faults>]) {
+    let compiled_names: Vec<(usize, String)> = script
+        .statuses
+        .iter()
+        .filter(|s| s.compiled)
+        .map(|s| (s.slot, s.name.clone()))
+        .collect();
+    script.runtime_faults.clear();
+    for (i, faults) in latest.iter().enumerate() {
+        let Some(faults) = *faults else {
+            continue;
+        };
+        let (slot, name) = compiled_names
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| (i, format!("Slot {}", i + 1)));
+        script.runtime_faults.push((slot, name, faults));
+    }
 }
 
 impl ScriptState {
@@ -695,6 +733,7 @@ fn same_pending_target(a: &Command, b: &Command) -> bool {
                 cell: c1,
                 keys: k1,
                 continuous: cont1,
+                mouse: m1,
                 ..
             },
             Command::Control {
@@ -705,9 +744,16 @@ fn same_pending_target(a: &Command, b: &Command) -> bool {
                 cell: c2,
                 keys: k2,
                 continuous: cont2,
+                mouse: m2,
                 ..
             },
-        ) => *cont1 && *cont2 && (p1, g1, s1, i1, c1, k1) == (p2, g2, s2, i2, c2, k2),
+        ) => {
+            *cont1
+                && *cont2
+                && matches!(m1, 0 | 3)
+                && matches!(m2, 0 | 3)
+                && (p1, g1, s1, i1, c1, k1, m1) == (p2, g2, s2, i2, c2, k2, m2)
+        }
         (
             Command::ControlText {
                 part: p1,
@@ -734,6 +780,7 @@ fn same_pending_target(a: &Command, b: &Command) -> bool {
                 n: n1,
                 cell: c1,
                 continuous: cont1,
+                mouse: m1,
                 ..
             },
             Command::Widget {
@@ -743,9 +790,16 @@ fn same_pending_target(a: &Command, b: &Command) -> bool {
                 n: n2,
                 cell: c2,
                 continuous: cont2,
+                mouse: m2,
                 ..
             },
-        ) => *cont1 && *cont2 && (p1, g1, s1, n1, c1) == (p2, g2, s2, n2, c2),
+        ) => {
+            *cont1
+                && *cont2
+                && matches!(m1, 0 | 3)
+                && matches!(m2, 0 | 3)
+                && (p1, g1, s1, n1, c1, m1) == (p2, g2, s2, n2, c2, m2)
+        }
         (
             Command::SetParam {
                 part: p1,
@@ -976,15 +1030,17 @@ fn is_discrete_script_barrier(cmd: &Command, part: usize) -> bool {
     match *cmd {
         Command::Control {
             part: p,
-            continuous: false,
+            continuous,
+            mouse,
             ..
         }
         | Command::Widget {
             part: p,
-            continuous: false,
+            continuous,
+            mouse,
             ..
-        }
-        | Command::ControlText { part: p, .. }
+        } => p == part && (!continuous || !matches!(mouse, 0 | 3)),
+        Command::ControlText { part: p, .. }
         | Command::ControlDrop { part: p, .. }
         | Command::DropItem { part: p, .. } => p == part,
         _ => false,
@@ -1024,7 +1080,12 @@ fn pending_coalesce_barrier(queued: &Command, incoming: &Command) -> bool {
 
 fn is_coalesceable_pending(cmd: &Command) -> bool {
     match *cmd {
-        Command::Control { continuous, .. } | Command::Widget { continuous, .. } => continuous,
+        Command::Control {
+            continuous, mouse, ..
+        }
+        | Command::Widget {
+            continuous, mouse, ..
+        } => continuous && matches!(mouse, 0 | 3),
         Command::ControlText { .. }
         | Command::SetParam { .. }
         | Command::SetMacro { .. }
@@ -1101,7 +1162,7 @@ impl Rack {
             units: Ring::new(16 * MAX_PARTS),
             sounds: Ring::new(256),
             zones: requests::ZoneRings::new(MAX_PARTS),
-            unpurges: Ring::new(16 * MAX_PARTS),
+            unpurges: Ring::new(256 * MAX_PARTS),
             files: Ring::new(16 * MAX_PARTS),
             filed: Ring::new(16 * MAX_PARTS),
             looks: Ring::new(2 * MAX_PARTS),
@@ -1181,6 +1242,102 @@ impl Rack {
     #[inline]
     fn part_mut(&mut self, part: usize) -> Option<&mut Part> {
         self.parts.get_mut(part).and_then(Option::as_mut)
+    }
+
+    /// All performing (`make_perfview`) script slot indices available on `part`.
+    #[must_use]
+    pub fn perf_slots(&self, part: usize) -> &[usize] {
+        self.part(part)
+            .and_then(|p| p.view.as_ref())
+            .map_or(&[], crate::view::View::perf_slots)
+    }
+
+    /// The currently active performance-view script slot index for `part`.
+    #[must_use]
+    pub fn active_perf_slot(&self, part: usize) -> usize {
+        self.part(part)
+            .and_then(|p| p.view.as_ref())
+            .map_or(0, crate::view::View::active_perf_slot)
+    }
+
+    /// Switches `part`'s displayed face to performance-view script `slot`.
+    /// Returns `true` when `slot` is a valid performing slot on `part`.
+    pub fn set_perf_slot(&mut self, part: usize, slot: usize) -> bool {
+        let Some(p) = self.part_mut(part) else {
+            return false;
+        };
+        let Some(view) = p.view.as_mut() else {
+            return false;
+        };
+        if view.set_perf_slot(slot) {
+            p.script.look_needed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Per-script-slot load & compile status for `part` (both compiled and failed slots).
+    #[must_use]
+    pub fn part_script_statuses(&self, part: usize) -> &[ScriptSlotStatus] {
+        self.part(part)
+            .map_or(&[], |p| p.script.statuses.as_slice())
+    }
+
+    /// Live runtime script VM faults for `part` as `(slot, name, faults)` per compiled script.
+    #[must_use]
+    pub fn part_runtime_faults(&self, part: usize) -> Vec<(usize, String, kontra_engine::Faults)> {
+        self.part(part)
+            .map_or_else(Vec::new, |p| p.script.runtime_faults.clone())
+    }
+
+    /// Requests a one-shot live telemetry / `script_faults()` refresh for `part`
+    /// on the next [`Rack::tick`] (zero idle polling overhead).
+    pub fn request_telemetry_refresh(&mut self, part: usize) {
+        if let Some(p) = self.part_mut(part) {
+            p.script.look_needed = true;
+        }
+    }
+
+    /// Deduplicated missing `.nka`/`.mid` script file paths recorded for `part`.
+    #[must_use]
+    pub fn part_missing_files(&self, part: usize) -> Vec<String> {
+        let Some(p) = self.part(part) else {
+            return Vec::new();
+        };
+        p.script
+            .missing_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Honest load summary counters for `part` (format, groups, translated vs prepared zones,
+    /// unprepared reasons, missing samples, and performing script slots).
+    #[must_use]
+    pub fn part_load_summary(&self, part: usize) -> Option<PartLoadSummary> {
+        let p = self.part(part)?;
+        let mut summary = p.script.load_summary.clone().or_else(|| {
+            let plan = p.plan.as_deref()?;
+            Some(PartLoadSummary {
+                format: edit_bridge::detect_format_tag(
+                    p.path.as_deref().or(p.source.as_deref()),
+                    plan,
+                ),
+                groups: plan.groups.len(),
+                zones_translated: plan.zones.len(),
+                zones_prepared: plan.zones.len(),
+                unprepared_reasons: Vec::new(),
+                missing_samples: 0,
+                perfview_slots: Vec::new(),
+            })
+        })?;
+        summary.perfview_slots = p
+            .view
+            .as_ref()
+            .map(|v| v.perf_slots().to_vec())
+            .unwrap_or_default();
+        Some(summary)
     }
 
     #[must_use]
@@ -2462,6 +2619,9 @@ impl Rack {
                     saves: saves.map(Path::to_owned),
                     rc: s.rc_folder,
                     data: data.clone(),
+                    #[cfg(feature = "compat")]
+                    resources: loaded.resources.clone(),
+                    missing: Arc::clone(&loaded.missing_files),
                 }));
             }
         }
@@ -2547,7 +2707,33 @@ impl Rack {
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         #[cfg(feature = "compat")]
-        let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
+        let (base_view, ui_diagnostics) = crate::view::View::of_with_diagnostics_preferring(
+            &loaded.faces,
+            &loaded.pages,
+            &engine,
+            near,
+            loaded.preferred_container.as_deref(),
+        );
+        #[cfg(not(feature = "compat"))]
+        let (base_view, ui_diagnostics) =
+            crate::view::View::of_with_diagnostics(&loaded.pages, &engine, near);
+        loaded.diagnostics.extend(ui_diagnostics);
+        {
+            let missing_init = loaded
+                .missing_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for missing in missing_init {
+                loaded.diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Audible,
+                    feature: "missing script file".into(),
+                    detail: missing,
+                });
+            }
+        }
+        #[cfg(feature = "compat")]
+        let view = base_view
             .map(|view| view.with_waves(waves))
             .or_else(|| {
                 let preset = near.filter(|p| kontra_format_toontrack::format::is_preset(p))?;
@@ -2570,20 +2756,53 @@ impl Rack {
             .or_else(|| ample_face.map(crate::view::View::direct))
             .or_else(|| drum_kit_face.map(crate::view::View::direct));
         #[cfg(not(feature = "compat"))]
-        let view = crate::view::View::of(&loaded.pages, &engine, near)
-            .or_else(|| drum_kit_face.map(crate::view::View::direct));
+        let view = base_view.or_else(|| drum_kit_face.map(crate::view::View::direct));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
         let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
+        let format_tag =
+            edit_bridge::detect_format_tag(path.as_deref().or(source.as_deref()), engine.plan());
+        // Refine script `has_ui` with post-init `make_perfview` page state and
+        // capture initial runtime faults from `on init`.
+        let mut compiled_idx = 0usize;
+        let mut compiled_names: Vec<(usize, String)> = Vec::new();
+        for st in &mut loaded.script_statuses {
+            if st.compiled {
+                if let Ok(at) = u8::try_from(compiled_idx)
+                    && engine.page(at).is_some_and(|p| p.performance)
+                {
+                    st.has_ui = true;
+                }
+                compiled_names.push((st.slot, st.name.clone()));
+                compiled_idx += 1;
+            }
+        }
+        let runtime_faults: Vec<(usize, String, kontra_engine::Faults)> = engine
+            .script_faults()
+            .into_iter()
+            .enumerate()
+            .map(|(i, faults)| {
+                let (slot, name) = compiled_names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| (i, format!("Slot {}", i + 1)));
+                (slot, name, faults)
+            })
+            .collect();
+        let mut load_summary = loaded.load_summary;
+        load_summary.format = format_tag.clone();
+        load_summary.perfview_slots = view
+            .as_ref()
+            .map(|v| v.perf_slots().to_vec())
+            .unwrap_or_default();
+        let faults_frame = (view.is_none() && !engine.plan().scripts.is_empty())
+            .then(|| crate::view::LookFrame::faults_only(engine.plan().scripts.len()));
         let mut editor_state = crate::edit::PartEditorState::default();
-        editor_state.init_for_load(
-            edit_bridge::detect_format_tag(path.as_deref(), engine.plan()),
-            engine.plan().groups.len(),
-            loaded.script_meta,
-        );
+        editor_state.init_for_load(format_tag, engine.plan().groups.len(), loaded.script_meta);
         let part_info = Part {
             source,
+            preferred_container: loaded.preferred_container,
             recall: engine.recall_law(),
             view,
             sounds,
@@ -2609,6 +2828,13 @@ impl Rack {
                 vars: loaded.persist,
                 loaded: saved,
                 slots,
+                statuses: loaded.script_statuses,
+                load_summary: Some(load_summary),
+                runtime_faults,
+                missing_files: loaded.missing_files,
+                #[cfg(feature = "compat")]
+                resources: loaded.resources,
+                faults_frame,
                 ..ScriptState::default()
             },
         };
@@ -2956,12 +3182,16 @@ impl Rack {
         }
         p.named.touch();
         p.script.mark_dirty();
-        let (widget_name, continuous) = view
+        let (widget_name, kind_continuous) = view
             .tree()
             .widgets
             .get(widget)
             .map(|w| (w.name.clone(), widget_kind_is_continuous(&w.kind)))
             .unwrap_or((String::new(), false));
+        // Button-down (`mouse == 1`) and button-up (`mouse == 2`) events on `ui_xy`
+        // carry `$NI_MOUSE_EVENT_TYPE` and cursor-switch `$CONTROL_PAR_ACTIVE_INDEX`
+        // transitions and must never be coalesced away by drag (`mouse == 3`) events.
+        let continuous = kind_continuous && matches!(mouse, 0 | 3);
         if view.apply_direct_tab_switch(widget) {
             view.applied_seq = view.applied_seq.max(ui_seq);
         } else if let Some((cc, cc_val)) = view.apply_cc_value(widget, value) {
@@ -3913,6 +4143,14 @@ impl Rack {
     }
 
     pub fn play(&mut self, event: Event) {
+        if self.interfaces == Interfaces::Shown {
+            for p in self.parts.iter_mut().flatten() {
+                if !p.script.statuses.is_empty() {
+                    p.script.look_needed = true;
+                    p.script.play_follow_up = true;
+                }
+            }
+        }
         self.send_coalesced(Command::Play(event));
     }
 
@@ -3989,7 +4227,19 @@ impl Rack {
             let Some(p) = self.part_mut(frame.part) else {
                 continue;
             };
+            if p.script.generation == frame.generation && !frame.script_faults.is_empty() {
+                update_runtime_faults(&mut p.script, &frame.script_faults);
+            }
             let Some(view) = p.view.as_mut() else {
+                if p.script.generation == frame.generation {
+                    p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(frame.ui_epoch);
+                    if std::mem::take(&mut p.script.play_follow_up) {
+                        p.script.look_needed = true;
+                    }
+                    p.script.faults_frame = Some(frame);
+                } else if p.script.faults_frame.is_none() {
+                    p.script.faults_frame = Some(frame);
+                }
                 continue;
             };
             if p.script.generation == frame.generation {
@@ -4002,10 +4252,14 @@ impl Rack {
                 };
                 #[cfg(not(feature = "compat"))]
                 let resync = view.refresh(frame);
+                let new_diags = view.take_diagnostics();
+                if !new_diags.is_empty() {
+                    p.diagnostics.extend(new_diags);
+                }
                 if whole {
                     p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(ui_epoch);
                 }
-                if !whole || resync {
+                if !whole || resync || std::mem::take(&mut p.script.play_follow_up) {
                     p.script.look_needed = true;
                 }
                 p.named.look(view.tree());
@@ -4026,7 +4280,12 @@ impl Rack {
             if !needed {
                 continue;
             }
-            let Some(mut frame) = p.view.as_mut().and_then(|v| v.frame.take()) else {
+            let Some(mut frame) = p
+                .view
+                .as_mut()
+                .and_then(|v| v.frame.take())
+                .or_else(|| p.script.faults_frame.take())
+            else {
                 continue;
             };
             p.script.look_needed = false;
@@ -4783,6 +5042,157 @@ mod tests {
         assert!(
             view.tree().widgets.iter().any(|w| w.text.contains("Kick")),
             "expected drum pad widgets in face"
+        );
+    }
+
+    /// UI-06: `ui_xy` button-down (`mouse = 1`) followed by drag (`mouse = 3`) and
+    /// button-up (`mouse = 2`) must all be preserved in chronological order, while
+    /// repeated drag updates on the same cell coalesce cleanly and cursor switches
+    /// across cells (`cell = 0` vs `cell = 2`) are never merged.
+    #[test]
+    fn xy_press_drag_release_and_cursor_switches_are_preserved_in_order() {
+        use std::collections::VecDeque;
+
+        use kontra_ui_model::UiModifiers;
+
+        use super::{Command, push_pending_coalesced};
+
+        let mut q = VecDeque::new();
+        let make_xy_cmd =
+            |cell: u32, value: i64, mouse: u8, continuous: bool, ui_seq: u64| Command::Control {
+                part: 0,
+                generation: 1,
+                ui_seq,
+                slot: 0,
+                id: 1001,
+                cell,
+                value,
+                keys: UiModifiers::default(),
+                continuous,
+                mouse,
+            };
+
+        // Even if a caller passes `continuous: true` on `mouse = 1` or `2`,
+        // `push_pending_coalesced` must NEVER coalesce press/release away.
+        push_pending_coalesced(&mut q, make_xy_cmd(0, 100, 1, true, 1));
+        push_pending_coalesced(&mut q, make_xy_cmd(0, 200, 3, true, 2));
+        push_pending_coalesced(&mut q, make_xy_cmd(0, 350, 3, true, 3));
+        push_pending_coalesced(&mut q, make_xy_cmd(0, 350, 2, true, 4));
+        // Cursor switch to cursor 1 (`cell = 2`) must stay distinct from cursor 0 (`cell = 0`).
+        push_pending_coalesced(&mut q, make_xy_cmd(2, 500, 1, false, 5));
+        push_pending_coalesced(&mut q, make_xy_cmd(2, 600, 3, true, 6));
+        push_pending_coalesced(&mut q, make_xy_cmd(2, 600, 2, false, 7));
+
+        let observed: Vec<(u32, i64, u8)> = q
+            .iter()
+            .map(|cmd| match *cmd {
+                Command::Control {
+                    cell, value, mouse, ..
+                } => (cell, value, mouse),
+                _ => panic!("expected Command::Control"),
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (0, 100, 1),
+                (0, 350, 3),
+                (0, 350, 2),
+                (2, 500, 1),
+                (2, 600, 3),
+                (2, 600, 2),
+            ],
+            "press (1), coalesced latest drag (3), and release (2) must be preserved in order per cursor"
+        );
+    }
+
+    /// UI-06 end-to-end through `Rack::control_mouse_with_seq` on a real `Kind::Xy`
+    /// widget: press (1), multiple drags (3), and release (2) reach the queue in order.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn rack_control_mouse_on_xy_preserves_down_drag_up_order() {
+        use kontra_engine::ir;
+        use kontra_stream::{Store, StoreConfig};
+        use kontra_ui_model::UiModifiers;
+
+        use super::{Command, Rack};
+
+        let ksp = r#"
+on init
+    make_perfview
+    declare ui_xy ?pad[4]
+end on
+"#;
+        let inst = ir::Instrument {
+            name: "XyTest".into(),
+            scripts: vec![ir::Script {
+                name: "XY".into(),
+                slot: 0,
+                dialect: ir::Dialect::Ksp,
+                source: ksp.into(),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            }],
+            ..ir::Instrument::DEFAULT
+        };
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, mut audio) = Rack::new(48_000, store, 512);
+        rack.load_ir(0, inst, None).unwrap();
+        // Drain initial install command onto the audio thread.
+        audio.process(64, &[]);
+        rack.tick();
+
+        let xy_widget = rack.parts()[0]
+            .as_ref()
+            .and_then(|p| p.view.as_ref())
+            .and_then(|v| {
+                v.tree()
+                    .widgets
+                    .iter()
+                    .position(|w| matches!(w.kind, kontra_ui_model::Kind::Xy { .. }))
+            })
+            .expect("ui_xy widget built");
+
+        // Saturate the command ring or inspect pending queue directly via `push_pending_coalesced`
+        // by filling the ring before sending press -> drag -> drag -> release.
+        let keys = UiModifiers::default();
+        // Fill pending directly by calling `control_mouse_with_seq` after saturating `channels.commands`
+        while rack.channels.commands.send(Command::Tempo(120.0)).is_ok() {}
+        rack.control_mouse_with_seq(0, xy_widget, Some(0), 0.25, keys, 1, 1);
+        rack.control_mouse_with_seq(0, xy_widget, Some(0), 0.50, keys, 2, 3);
+        rack.control_mouse_with_seq(0, xy_widget, Some(0), 0.75, keys, 3, 3);
+        rack.control_mouse_with_seq(0, xy_widget, Some(0), 0.75, keys, 4, 2);
+        // Switch to cursor 1 (`cell = 2`): press + release.
+        rack.control_mouse_with_seq(0, xy_widget, Some(2), 0.10, keys, 5, 1);
+        rack.control_mouse_with_seq(0, xy_widget, Some(2), 0.10, keys, 6, 2);
+
+        let events: Vec<(u32, u8, bool)> = rack
+            .pending
+            .iter()
+            .filter_map(|c| match *c {
+                Command::Control {
+                    cell,
+                    mouse,
+                    continuous,
+                    ..
+                } => Some((cell, mouse, continuous)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (0, 1, false),
+                (0, 3, true),
+                (0, 2, false),
+                (2, 1, false),
+                (2, 2, false),
+            ],
+            "mouse down (1) and up (2) on Kind::Xy must be discrete and preserved around drags (3)"
         );
     }
 }

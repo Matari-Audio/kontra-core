@@ -9,7 +9,7 @@ use kontra_design::{
 use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
-use super::{Action, App};
+use super::{Action, App, Part, ScriptIssue};
 use crate::theme::{CONTROL, HAIR, INSET, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
 use morf_kit::{Face, label};
 
@@ -212,20 +212,312 @@ fn profiler_view(t: &morf_kit::Tokens, perf: &PerfSnapshot, fallback_voices: u32
     ui::region(t, Plane::Panel, ui::down(t, [head, body])).w(Len::Pct(100.))
 }
 
+fn format_script_status_line(issue: &ScriptIssue) -> (String, TextTone) {
+    let slot_num = issue.slot + 1;
+    let name = if issue.name.is_empty() {
+        "Script"
+    } else {
+        issue.name.as_str()
+    };
+    let dialect = if issue.dialect.is_empty() {
+        "Script"
+    } else {
+        issue.dialect.as_str()
+    };
+    if issue.is_compile_error() {
+        let msg = if issue.detail.is_empty() {
+            format!("Slot {slot_num} ({name}, {dialect}): FAILED")
+        } else {
+            format!(
+                "Slot {slot_num} ({name}, {dialect}): FAILED — {}",
+                issue.detail
+            )
+        };
+        (msg, TextTone::Danger)
+    } else if issue.is_runtime_fault() {
+        let count = issue.fault_count.max(1);
+        let noun = if count == 1 {
+            "runtime fault"
+        } else {
+            "runtime faults"
+        };
+        let breakdown = if issue.fault_breakdown.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = issue
+                .fault_breakdown
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            if items.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", items.join(", "))
+            }
+        };
+        let msg = if issue.detail.is_empty() {
+            format!("Slot {slot_num} ({name}, {dialect}): {count} {noun}{breakdown}")
+        } else {
+            format!(
+                "Slot {slot_num} ({name}, {dialect}): {count} {noun}{breakdown} — {}",
+                issue.detail
+            )
+        };
+        (msg, TextTone::Warning)
+    } else if issue.is_problem() {
+        let msg = if issue.detail.is_empty() {
+            format!("Slot {slot_num} ({name}, {dialect}): {}", issue.status)
+        } else {
+            format!(
+                "Slot {slot_num} ({name}, {dialect}): {} — {}",
+                issue.status, issue.detail
+            )
+        };
+        (msg, TextTone::Warning)
+    } else {
+        (
+            format!("Slot {slot_num} ({name}, {dialect}): OK"),
+            TextTone::Secondary,
+        )
+    }
+}
+
+fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
+    let mut rows = Vec::new();
+    let title = if part.library.is_empty() {
+        format!("{}. {}", idx + 1, part.name)
+    } else {
+        format!("{}. {} ({})", idx + 1, part.name, part.library)
+    };
+    let (badge_text, badge_tone) = if part.has_script_compile_error() {
+        ("FAILED", Tone::Danger)
+    } else if part.has_health_warning() {
+        ("WARNINGS", Tone::Warning)
+    } else {
+        ("OK", Tone::Dim)
+    };
+
+    let mut meta_chunks = Vec::new();
+    let mut dropped_zones = 0usize;
+    if let Some(h) = &part.health_summary {
+        if !h.format_label.is_empty() {
+            meta_chunks.push(h.format_label.clone());
+        }
+        meta_chunks.push(format!("{} groups", h.groups));
+        dropped_zones = h.dropped_zones();
+        if dropped_zones > 0 {
+            meta_chunks.push(format!(
+                "{} / {} zones ({dropped_zones} dropped)",
+                h.zones_prepared, h.zones_translated
+            ));
+        } else {
+            meta_chunks.push(format!(
+                "{} / {} zones",
+                h.zones_prepared, h.zones_translated
+            ));
+        }
+    } else if !part.groups.is_empty() || !part.zones.is_empty() {
+        meta_chunks.push(format!(
+            "{} groups · {} zones",
+            part.groups.len(),
+            part.zones.len()
+        ));
+    }
+
+    rows.push(
+        hstrip([
+            ui::text(t, title, TextSize::Body, TextTone::Primary).grow(1),
+            mono_tone(
+                t,
+                meta_chunks.join(" · "),
+                if dropped_zones > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Dim
+                },
+            )
+            .shrink(0),
+            mono_tone(t, badge_text, badge_tone).shrink(0),
+        ])
+        .w(Len::Pct(100.)),
+    );
+
+    if let Some(h) = &part.health_summary {
+        for (reason, count) in &h.unprepared_reasons {
+            rows.push(
+                ui::text(
+                    t,
+                    format!("  Dropped zones ({count}): {reason}"),
+                    TextSize::Caption,
+                    TextTone::Warning,
+                )
+                .wrap_text()
+                .w(Len::Pct(100.)),
+            );
+        }
+    }
+
+    if !part.script_issues.is_empty() {
+        for issue in &part.script_issues {
+            let (line, tone) = format_script_status_line(issue);
+            rows.push(
+                ui::text(t, format!("  {line}"), TextSize::Caption, tone)
+                    .wrap_text()
+                    .w(Len::Pct(100.)),
+            );
+        }
+    } else if !part.scripts.is_empty() {
+        rows.push(
+            ui::text(
+                t,
+                format!(
+                    "  Scripts ({}): {}",
+                    part.scripts.len(),
+                    part.scripts.join(", ")
+                ),
+                TextSize::Caption,
+                TextTone::Secondary,
+            )
+            .wrap_text()
+            .w(Len::Pct(100.)),
+        );
+    }
+
+    if let Some(h) = &part.health_summary
+        && !h.missing_files.is_empty()
+    {
+        rows.push(
+            ui::text(
+                t,
+                format!("  Missing assets ({}):", h.missing_files.len()),
+                TextSize::Caption,
+                TextTone::Warning,
+            )
+            .w(Len::Pct(100.)),
+        );
+        const MAX_SHOWN_MISSING: usize = 8;
+        for path in h.missing_files.iter().take(MAX_SHOWN_MISSING) {
+            rows.push(
+                ui::text(
+                    t,
+                    format!("    - {path}"),
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                )
+                .wrap_text()
+                .w(Len::Pct(100.)),
+            );
+        }
+        if h.missing_files.len() > MAX_SHOWN_MISSING {
+            let more = h.missing_files.len() - MAX_SHOWN_MISSING;
+            rows.push(
+                ui::text(
+                    t,
+                    format!("    … and {more} more (all included in Copy/Save Report)"),
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                )
+                .w(Len::Pct(100.)),
+            );
+        }
+    }
+
+    for need in &part.needs {
+        rows.push(
+            ui::text(
+                t,
+                format!("  Warning: {need}"),
+                TextSize::Caption,
+                TextTone::Warning,
+            )
+            .wrap_text()
+            .w(Len::Pct(100.)),
+        );
+    }
+
+    vtight(rows).pad((SPACE, TIGHT)).w(Len::Pct(100.))
+}
+
+fn parts_health_view(t: &morf_kit::Tokens, parts: &[Part]) -> Option<El> {
+    if parts.is_empty() {
+        return None;
+    }
+    let issues_count = parts.iter().filter(|p| p.has_health_warning()).count();
+    let summary = if issues_count > 0 {
+        format!("{} loaded · {} with issues", parts.len(), issues_count)
+    } else {
+        format!("{} loaded · all OK", parts.len())
+    };
+    let head = ui::head(
+        t,
+        Plane::Shell,
+        section("Loaded Instruments & Script Health"),
+        counter_pill(t, "Status", summary, issues_count > 0),
+    );
+    let cards: Vec<El> = parts
+        .iter()
+        .enumerate()
+        .map(|(idx, part)| part_health_card(t, idx, part))
+        .collect();
+    let body = ui::down(t, cards)
+        .w(Len::Pct(100.))
+        .scroll()
+        .max_h(CONTROL * 10.)
+        .id("report-health-list");
+    Some(
+        ui::region(t, Plane::Panel, ui::down(t, [head, body]))
+            .w(Len::Pct(100.))
+            .shrink(0)
+            .id("report-health-section"),
+    )
+}
+
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let t = app.look.kit();
     let mut tools = Vec::new();
-    for (id, label_text, action) in [
-        ("report-copy", "Copy diagnostics", Action::CopyDiagnostics),
-        ("report-export", "Export…", Action::ExportReport),
-        ("report-logs", "Log folder", Action::LogFolder),
-        ("report-refresh", "Refresh", Action::Refresh),
+    for (id, label_text, tone, tip, action) in [
+        (
+            "report-copy",
+            "Copy Report",
+            PressTone::Primary,
+            "Copy full sanitized compatibility report to clipboard",
+            Action::CopyDiagnostics,
+        ),
+        (
+            "report-save",
+            "Save Report",
+            PressTone::Quiet,
+            "Save full sanitized compatibility report into the KONTRA log folder",
+            Action::SaveDiagnostics,
+        ),
+        (
+            "report-export",
+            "Export…",
+            PressTone::Quiet,
+            "Choose a location to export the compatibility report",
+            Action::ExportReport,
+        ),
+        (
+            "report-logs",
+            "Log folder",
+            PressTone::Quiet,
+            "Open KONTRA's log and reports folder",
+            Action::LogFolder,
+        ),
+        (
+            "report-refresh",
+            "Refresh",
+            PressTone::Quiet,
+            "Rescan library folders",
+            Action::Refresh,
+        ),
     ] {
-        let b = ui::press(ui, &t, id, None, label_text, PressTone::Quiet);
+        let b = ui::press(ui, &t, id, None, label_text, tone);
         if b.changed {
             out.push(action);
         }
-        tools.push(b.el);
+        tools.push(b.el.tip(tip));
     }
     let dev_label = if app.report_latent.is_empty() {
         "Developer".to_owned()
@@ -345,13 +637,22 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if let Some(n) = toggled {
         v.report_open = (v.report_open != Some(n)).then_some(n);
     }
+    let has_part_issues = app.parts.iter().any(Part::has_health_warning);
     let list = if entries.is_empty() {
-        let empty = if app.report_latent.is_empty() {
-            "Everything loaded as written."
+        let (empty, tone) = if has_part_issues {
+            (
+                "Issues detected in loaded instruments — inspect Loaded Instruments & Script Health above or click Copy Report.",
+                TextTone::Warning,
+            )
+        } else if app.report_latent.is_empty() {
+            ("Everything loaded as written.", TextTone::Secondary)
         } else {
-            "Everything loaded as written. Enable Developer to inspect latent details."
+            (
+                "Everything loaded as written. Enable Developer to inspect latent details.",
+                TextTone::Secondary,
+            )
         };
-        ui::text(&t, empty, TextSize::Caption, TextTone::Secondary).pad(SPACE * 2.)
+        ui::text(&t, empty, TextSize::Caption, tone).pad(SPACE * 2.)
     } else {
         ui::down(&t, rows)
             .w(Len::Pct(100.))
@@ -369,16 +670,13 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .pad((SPACE, TIGHT)),
     )
     .shrink(0);
-    ui::down(
-        &t,
-        [
-            profiler_view(&t, &app.perf, app.stats.voices),
-            toolbar,
-            filter_bar,
-            list.min_h(0).grow(1),
-        ],
-    )
-    .w(Len::Pct(100.))
+    let mut sections = vec![profiler_view(&t, &app.perf, app.stats.voices), toolbar];
+    if let Some(health_section) = parts_health_view(&t, &app.parts) {
+        sections.push(health_section);
+    }
+    sections.push(filter_bar);
+    sections.push(list.min_h(0).grow(1));
+    ui::down(&t, sections).w(Len::Pct(100.))
 }
 
 #[cfg(test)]

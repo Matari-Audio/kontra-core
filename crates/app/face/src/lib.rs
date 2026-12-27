@@ -1995,4 +1995,57 @@ end on
             "Resources/pictures/knob.png"
         );
     }
+
+    #[test]
+    fn pictured_menu_uses_six_state_strip_by_default_and_fixed_when_picture_state_set() {
+        let script = kontra_ksp::compile(
+            "on init
+                make_perfview
+                declare ui_menu $m_dynamic
+                declare ui_menu $m_fixed
+                set_control_par_str(get_ui_id($m_dynamic), $CONTROL_PAR_PICTURE, \"menu_strip\")
+                set_control_par_str(get_ui_id($m_fixed), $CONTROL_PAR_PICTURE, \"menu_strip\")
+                set_control_par(get_ui_id($m_fixed), $CONTROL_PAR_PICTURE_STATE, 3)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let face = Face::of(&script, &[]);
+        let dyn_id = face.control_id("$m_dynamic").expect("$m_dynamic id");
+        let fix_id = face.control_id("$m_fixed").expect("$m_fixed id");
+        let pic_par = par_id(&face, "$CONTROL_PAR_PICTURE");
+        let state_par = par_id(&face, "$CONTROL_PAR_PICTURE_STATE");
+        let mut engine = MockLooks::default();
+        engine.set_text(dyn_id, pic_par, "menu_strip");
+        engine.set_text(fix_id, pic_par, "menu_strip");
+        engine.set(fix_id, state_par, 3);
+        let live = Live::new(&face, 0, &engine, &|_| {
+            Some(ui::ImageMeta {
+                frames: 6,
+                size: Some(ui::Size {
+                    width: 60.0,
+                    height: 20.0,
+                }),
+                ..Default::default()
+            })
+        })
+        .expect("Live::new");
+        let dynamic = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$m_dynamic")
+            .expect("$m_dynamic widget");
+        assert_eq!(dynamic.images[0].strip_mode, ui::StripMode::SixStateKontakt);
+        assert_eq!(dynamic.images[0].frame, None);
+
+        let fixed = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "$m_fixed")
+            .expect("$m_fixed widget");
+        assert_eq!(fixed.images[0].strip_mode, ui::StripMode::Fixed(3));
+        assert_eq!(fixed.images[0].frame, Some(3));
+    }
 }

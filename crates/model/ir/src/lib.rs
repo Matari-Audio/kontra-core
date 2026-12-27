@@ -74,6 +74,9 @@ pub struct Instrument {
     pub source_path: Option<std::path::PathBuf>,
     /// Library root discovered when loading, when known.
     pub library_path: Option<std::path::PathBuf>,
+    /// Preferred resource container (e.g. `.nkr` or loose `Resources/` path)
+    /// declared by the preset (`FNTableImpl` `0x4b` or `FileNameListPreK51` `0x3d`).
+    pub preferred_container: Option<String>,
     pub samples: Vec<Sample>,
     pub groups: Vec<Group>,
     /// Output buses; group `bus` indexes here. Empty means one main bus.
@@ -205,6 +208,7 @@ impl Instrument {
         name: String::new(),
         source_path: None,
         library_path: None,
+        preferred_container: None,
         samples: Vec::new(),
         groups: Vec::new(),
         buses: Vec::new(),

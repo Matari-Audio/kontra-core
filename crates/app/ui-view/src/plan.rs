@@ -368,6 +368,9 @@ pub(super) fn frame(
             (Kind::Button { .. } | Kind::Switch, Role::Strip) => {
                 usize::from(w.number() != 0.).min(frames.saturating_sub(1))
             }
+            (Kind::Menu { .. }, Role::Strip) => {
+                kontakt_picture_frame(w.number() != 0., held, over, frames)
+            }
             _ => 0,
         },
     }

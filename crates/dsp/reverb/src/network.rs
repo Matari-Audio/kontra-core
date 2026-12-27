@@ -378,26 +378,43 @@ impl Network {
         (pre + line + units) * factor
     }
     pub fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        silence.fill([0.0; 2]);
-        match self.pair.take() {
-            Some(mut pair) => {
-                for chunk in silence.chunks_mut(BLOCK) {
-                    pair.process(chunk, |low| self.tick(low.len()));
-                }
-                self.pair = Some(pair);
-            }
-            None => self.tick(silence.len()),
+        let len = silence.len();
+        if len == 0 {
+            return;
         }
+        let low_frames = match self.pair.as_mut() {
+            Some(pair) => pair.idle(len),
+            None => len,
+        };
+        self.tick(low_frames);
     }
-    fn tick(&mut self, frames: usize) {
-        for _ in 0..frames {
-            if self.controls.moving() || self.lengths.moving() {
-                self.glide();
-            }
+    fn tick(&mut self, mut frames: usize) {
+        while frames > 0 && (self.controls.moving() || self.lengths.moving()) {
+            self.glide();
             self.w = self.w.wrapping_add(1);
             let (c, s) = self.phasor;
             let (cw, sw) = self.rot;
             self.phasor = (c * cw - sw * s, c * sw + s * cw);
+            frames -= 1;
+        }
+        if frames == 0 {
+            return;
+        }
+        self.w = self.w.wrapping_add(frames);
+        if self.rot != (1.0, 0.0) {
+            let (mut cr, mut sr) = self.rot;
+            let (mut c, mut s) = self.phasor;
+            let mut n = frames;
+            while n > 0 {
+                if (n & 1) != 0 {
+                    (c, s) = (c * cr - s * sr, c * sr + s * cr);
+                }
+                n >>= 1;
+                if n > 0 {
+                    (cr, sr) = (cr * cr - sr * sr, 2.0 * cr * sr);
+                }
+            }
+            self.phasor = (c, s);
         }
     }
     fn run(&mut self, io: &mut [[f32; 2]]) {

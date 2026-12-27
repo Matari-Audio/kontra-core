@@ -95,9 +95,16 @@ pub fn is_promoted_mod_eq(group: &Group, n: usize, e: &ir::Effect) -> bool {
         && crate::voice_rack::is_group_invariant_eq(group, n, &e.kind)
 }
 
-/// Whether the slice `start..end` contains any non-bypassed slot requiring a
-/// group rack even without pre-amp `Stereo` promotion (wet effects or CC-only
-/// modulated `Eq`).
+/// Whether a slot requires the group's summed rack: any active wet slot, or
+/// any `!voice_rack::supported` wet slot even when initially bypassed (so a
+/// runtime script un-bypass activates it in slot order without staying dry-only).
+#[inline]
+fn requires_group_rack(e: &ir::Effect) -> bool {
+    wet(&e.kind) && (!e.bypass || !crate::voice_rack::supported(&e.kind))
+}
+
+/// Whether the slice `start..end` contains any slot requiring a group rack
+/// even without pre-amp `Stereo` promotion (wet effects or CC-only modulated `Eq`).
 pub fn has_non_stereo_group_slot(group: &Group, start: usize, end: usize) -> bool {
     group
         .inserts
@@ -107,12 +114,12 @@ pub fn has_non_stereo_group_slot(group: &Group, start: usize, end: usize) -> boo
         .enumerate()
         .any(|(rel, e)| {
             e.as_ref().is_some_and(|e| {
-                (!e.bypass && wet(&e.kind)) || is_promoted_mod_eq(group, start + rel, e)
+                requires_group_rack(e) || is_promoted_mod_eq(group, start + rel, e)
             })
         })
 }
 
-/// The first slot the group's sum runs, when an active wet slot, CC-only
+/// The first slot the group's sum runs, when a wet slot, CC-only
 /// modulated `Eq`, or promotable non-diagonal `Stereo` sits at or after it.
 pub fn split(group: &Group, units: &[Unit]) -> Option<usize> {
     let after_units = units
@@ -132,7 +139,7 @@ pub fn split(group: &Group, units: &[Unit]) -> Option<usize> {
             .any(|(rel, e)| {
                 let n = start + rel;
                 e.as_ref().is_some_and(|e| {
-                    (!e.bypass && wet(&e.kind))
+                    requires_group_rack(e)
                         || is_promoted_mod_eq(group, n, e)
                         || (allow_stereo && is_promotable_stereo(group, n, e))
                 })
@@ -548,5 +555,81 @@ mod tests {
         // and GroupRacks runs slot 0 then slot 1 in exact slot order.
         assert!(units.is_empty(), "slot 1 must not jump ahead of slot 0");
         assert_eq!(split(&g, &units), Some(0));
+    }
+
+    #[test]
+    fn bypassed_unsupported_wet_before_drive_keeps_group_rack_and_preserves_filter_fast_path() {
+        // Case 1: Bypassed Limiter (wet, !supported) at slot 0 before Overdrive at slot 1.
+        // Slot 1 must NOT jump into voice_rack, and split must start at 0 so un-bypassing
+        // slot 0 later via script runs Limiter -> Overdrive in exact slot order.
+        let mut g = Group::standard();
+        g.amp_split = 4;
+        g.inserts = vec![
+            Some(ir::Effect {
+                kind: ir::EffectKind::Limiter(ir::Limiter {
+                    release_ms: 50.0,
+                    ceiling_db: -1.0,
+                    ..ir::Limiter::PEAK
+                }),
+                bypass: true,
+                output: 1.0,
+                dry: 0.0,
+            }),
+            Some(ir::Effect {
+                kind: ir::EffectKind::Overdrive(ir::Overdrive {
+                    split_hz: [200.0, 1000.0, 4000.0],
+                    smooth_hz: [2000.0, 4000.0, 8000.0],
+                    drive: 0.7,
+                    mix: 1.0,
+                    level: 1.0,
+                    curve: std::borrow::Cow::Borrowed(&[]),
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }),
+        ];
+        let units = crate::voice_rack::template(&g, 48_000);
+        assert!(
+            units.is_empty(),
+            "Overdrive must not jump ahead of initially-bypassed Limiter"
+        );
+        assert_eq!(split(&g, &units), Some(0));
+
+        // Case 2: Modulated LP2 filter at slot 0 (Afflatus voice-rack fast path) followed by
+        // initially-bypassed Limiter at slot 1 keeps slot 0 in voice_rack and splits at 1.
+        let mut g2 = Group::standard();
+        g2.amp_split = 4;
+        g2.inserts = vec![
+            Some(ir::Effect {
+                kind: ir::EffectKind::Filter(ir::Filter {
+                    hz: 1200.0,
+                    ..ir::Filter::default()
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }),
+            g.inserts[0].clone(),
+        ];
+        g2.mods.push(ir::Mod {
+            name: String::new(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route: ir::ModRoute::new(
+                ir::Source::Velocity,
+                ir::ParamAddr::FilterCutoff { insert: 0 },
+                0.5,
+            ),
+        });
+        let units2 = crate::voice_rack::template(&g2, 48_000);
+        assert_eq!(units2.len(), 1);
+        assert_eq!(
+            crate::voice_rack::single_lp_simd_stages(&units2, &g2.inserts, g2.amp_split),
+            1,
+            "Afflatus single-LP2 SIMD fast path must remain intact"
+        );
+        assert_eq!(split(&g2, &units2), Some(1));
     }
 }

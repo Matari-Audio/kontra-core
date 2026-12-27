@@ -352,6 +352,8 @@ pub(super) fn widget(
     // cells for readback but positions the widget at the pixel coordinates,
     // tracked explicitly via `pos_x_px` / `pos_y_px` so moving to `(0, 0)`
     // never snaps back to grid cell `(1, 1)` (`+66, +2`).
+    let explicit_px_x = p.int("pos_x_px").is_some_and(|f| f != 0);
+    let explicit_px_y = p.int("pos_y_px").is_some_and(|f| f != 0);
     if let (Some(column), Some(row)) = (p.int("$CONTROL_PAR_GRID_X"), p.int("$CONTROL_PAR_GRID_Y"))
     {
         match (u32::try_from(column), u32::try_from(row)) {
@@ -370,7 +372,8 @@ pub(super) fn widget(
                     w.placement = ui::Placement::Grid { column, row };
                 }
             }
-            _ => w.hidden = true,
+            _ if !explicit_px_x && !explicit_px_y => w.hidden = true,
+            _ => {}
         }
     }
     w.hide = ui::Parts {
@@ -537,17 +540,25 @@ pub(super) fn widget(
         let mut image = ui::ImageUse::new(asset, role);
         // A button or switch picture, of any frame count, sits one pixel
         // right and down inside its face (probed in Kontakt 8 at 100 % and 150 %)
-        // and uses Kontakt's 6-state interactive strip layout.
+        // and uses Kontakt's 6-state interactive strip layout; pictured menus also
+        // use Kontakt's 6-state strip layout (without the button/switch inset).
         if matches!(kind, ControlKind::Button | ControlKind::Switch) {
             image.inset = [1.0, 1.0];
             image.strip_mode = ui::StripMode::SixStateKontakt;
+        } else if kind == ControlKind::Menu {
+            image.strip_mode = ui::StripMode::SixStateKontakt;
         }
-        // KSP: PICTURE_STATE picks the frame of a label, table, value edit
-        // or XY pad only. Any other control's value picks its frame; read for
-        // all, an unset 0 pinned every knob and switch to its first frame.
+        // KSP: PICTURE_STATE picks the frame of a label, table, value edit,
+        // XY pad, or menu (when explicitly set). Any other control's value picks
+        // its frame; read for all, an unset 0 pinned every knob and switch to its
+        // first frame.
         let fixed = matches!(
             kind,
-            ControlKind::Label | ControlKind::Table | ControlKind::ValueEdit | ControlKind::Xy
+            ControlKind::Label
+                | ControlKind::Table
+                | ControlKind::ValueEdit
+                | ControlKind::Xy
+                | ControlKind::Menu
         );
         image.frame = p
             .int("$CONTROL_PAR_PICTURE_STATE")

@@ -23,6 +23,9 @@ use moose::core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose::prelude::*;
 use morf_kit_shell::{Chord, Pages, ShellHost, ShellModal, ShellPage, ShellWindows, Shortcuts};
 
+use crate::diagnostics_report::{
+    format_diagnostics_report, populate_part_health, save_diagnostics_report,
+};
 use crate::lock;
 use crate::readout::Readout;
 use crate::{KontraParams, P, Request};
@@ -53,6 +56,8 @@ pub(crate) struct PartView {
     /// The instrument file its pictures are found near: a user preset's
     /// base, not the preset in KONTRA's own folder.
     source: Option<PathBuf>,
+    /// Instrument's declared preferred `.nkr` container filename, if any.
+    preferred_container: Option<String>,
     /// Base interface snapshot at `tree_revision`; kept immutable during
     /// incremental drags so `Snapshot::extract` never deep-clones under the
     /// rack lock, and compacted outside the lock when `patches` grows past 64.
@@ -95,6 +100,10 @@ pub(crate) struct PartView {
     diag_visible: Arc<Vec<String>>,
     /// Developer-only (`Impact::Latent`) diagnostics hidden behind Developer toggle.
     diag_latent: Arc<Vec<String>>,
+    /// Per-slot script compilation and runtime fault snapshot.
+    script_issues: Arc<Vec<app::ScriptIssue>>,
+    /// Structured per-part load & runtime health snapshot.
+    health_summary: Option<Arc<app::PartHealth>>,
     /// Live Editor Mode snapshot projected from `Rack::editor_snapshot`,
     /// revision-gated by `(editor_revision, plan_ptr)` and `Arc`-shared so
     /// unchanged ticks and frames never rebuild or clone all zones.
@@ -736,6 +745,22 @@ impl Snapshot {
                         Arc::new(p.latent_diagnostics(slot)),
                     ),
                 };
+                let mut health_probe = Part::default();
+                populate_part_health(rack, slot, &mut health_probe);
+                let script_issues = match same {
+                    Some(v) if *v.script_issues == health_probe.script_issues => {
+                        Arc::clone(&v.script_issues)
+                    }
+                    _ => Arc::new(health_probe.script_issues),
+                };
+                let health_summary = match same {
+                    Some(v)
+                        if v.health_summary.as_deref() == health_probe.health_summary.as_ref() =>
+                    {
+                        v.health_summary.clone()
+                    }
+                    _ => health_probe.health_summary.map(Arc::new),
+                };
                 let editor_key = rack.editor_revision(slot);
                 let (editor, ed_changed) = match same {
                     Some(v) if v.editor.0 == editor_key && v.name == p.name => {
@@ -750,6 +775,7 @@ impl Snapshot {
                         generation,
                         path: p.path.clone(),
                         source: p.source.clone().or_else(|| p.path.clone()),
+                        preferred_container: p.preferred_container.clone(),
                         tree,
                         tree_revision,
                         patches,
@@ -772,6 +798,8 @@ impl Snapshot {
                         needs,
                         diag_visible,
                         diag_latent,
+                        script_issues,
+                        health_summary,
                         editor,
                         bank_program: rack.bank(slot).map(|b| b.active),
                         bank_programs: Arc::new(
@@ -947,6 +975,7 @@ impl Snapshot {
                 p.mixer.0,
             )
                 .hash(&mut h);
+            (p.script_issues.as_ref(), p.health_summary.as_deref()).hash(&mut h);
             (
                 p.diag_count,
                 p.name.as_str(),
@@ -1098,7 +1127,11 @@ impl Snapshot {
             {
                 old_part.face = Some(Face {
                     tree: pf.tree,
-                    pictures: part_pictures(p.source.clone().or(pf.source), wake),
+                    pictures: part_pictures(
+                        p.source.clone().or(pf.source),
+                        p.preferred_container.clone(),
+                        wake,
+                    ),
                     gesture: Default::default(),
                     meters: pf.meters,
                 });
@@ -1190,9 +1223,9 @@ impl Snapshot {
                         f
                     })
                 }
-                _ => p
-                    .full_resolved()
-                    .map(|tree| face_resolved(tree, p.source.clone(), wake)),
+                _ => p.full_resolved().map(|tree| {
+                    face_resolved(tree, p.source.clone(), p.preferred_container.clone(), wake)
+                }),
             };
             // The controls the player is moving show where the player put
             // them until the script has had them.
@@ -1259,6 +1292,8 @@ impl Snapshot {
                 bank_programs: p.bank_programs.as_ref().clone(),
                 cc_learn_armed: p.cc_learn_armed.clone(),
                 cc_bindings: p.cc_bindings.as_ref().clone(),
+                script_issues: (*p.script_issues).clone(),
+                health_summary: p.health_summary.as_deref().cloned(),
                 ..Part::default()
             }
         });
@@ -1749,15 +1784,21 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
 /// the library at `path` off the UI thread.
 #[cfg(test)]
 fn face(tree: &Interface, path: Option<PathBuf>) -> Face {
-    face_resolved(resolved(tree), path, None)
+    face_resolved(resolved(tree), path, None, None)
 }
 
-fn part_pictures(path: Option<PathBuf>, wake: Option<&Arc<dyn Fn() + Send + Sync>>) -> Pictures {
+fn part_pictures(
+    path: Option<PathBuf>,
+    preferred_container: Option<String>,
+    wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+) -> Pictures {
     let library = Mutex::new(None);
     let read = Box::new(move |p: &str| {
         let path = path.as_deref()?;
         let mut library = library.lock().ok()?;
-        library.get_or_insert_with(|| Library::open(path)).read(p)
+        library
+            .get_or_insert_with(|| Library::open_preferring(path, preferred_container.as_deref()))
+            .read(p)
     });
     match wake {
         Some(w) => Pictures::with_wake(read, Arc::clone(w)),
@@ -1768,13 +1809,14 @@ fn part_pictures(path: Option<PathBuf>, wake: Option<&Arc<dyn Fn() + Send + Sync
 fn face_resolved(
     tree: Interface,
     path: Option<PathBuf>,
+    preferred_container: Option<String>,
     wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Face {
     #[cfg(test)]
     FACES.fetch_add(1, Ordering::Relaxed);
     Face {
         tree,
-        pictures: part_pictures(path, wake),
+        pictures: part_pictures(path, preferred_container, wake),
         gesture: Default::default(),
         meters: Default::default(),
     }
@@ -2014,6 +2056,10 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             let _ = rack.rebuild_option(slot, option, value);
             return;
         }
+        Action::SelectPerfSlot(_, perf_slot) => {
+            let _ = rack.set_perf_slot(slot, perf_slot);
+            return;
+        }
         Action::Sound {
             group,
             param,
@@ -2109,6 +2155,7 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::ControlDrag { part: n, .. }
         | Action::ControlDoubleTap { part: n, .. }
         | Action::Rebuild { part: n, .. }
+        | Action::SelectPerfSlot(n, _)
         | Action::Sound { part: n, .. } => Some(n),
         _ => None,
     }
@@ -2923,6 +2970,9 @@ impl morf::host::View for KontraView {
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
                 Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(app)),
+                Action::SaveDiagnostics => {
+                    save_diagnostics_report(&p, log_dir(), format_diagnostics_report(app));
+                }
                 Action::ExportReport => {
                     let contents = format_diagnostics_report(app);
                     let dir = log_dir();
@@ -3523,9 +3573,6 @@ pub(crate) fn write_diagnostics_report(path: &Path, contents: &str) -> std::io::
     std::fs::write(path, contents)
 }
 
-/// Formats a plain-text diagnostics report for [`Action::CopyDiagnostics`] and
-/// [`Action::ExportReport`]. Includes cross-platform redacted system info and
-/// latent developer diagnostics when the Developer toggle is enabled.
 fn ui_folder_health(health: kontra_library::FolderHealth) -> app::FolderHealth {
     match health {
         kontra_library::FolderHealth::Ok => app::FolderHealth::Ok,
@@ -3538,78 +3585,6 @@ fn ui_folder_health(health: kontra_library::FolderHealth) -> app::FolderHealth {
 
 fn existing_dir_or_parent(path: &Path) -> Option<PathBuf> {
     path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
-}
-
-fn format_diagnostics_report(app: &App) -> String {
-    use moose::core::diagnostics::sysinfo::{CollectOptions, collect, format_bundle};
-    use std::fmt::Write;
-
-    let b = &app.build;
-    let info = collect(&CollectOptions {
-        plugin_name: "KONTRA",
-        version: b.version,
-        git_sha: b.revision,
-        build_date: b.built,
-        format: b.formats,
-        host_daw: "",
-        gpu_renderer: "",
-    });
-    let mut extra = String::new();
-    let _ = writeln!(
-        extra,
-        "Parts loaded: {} · Voices: {} · RAM: {} MB",
-        app.parts.len(),
-        app.stats.voices,
-        app.stats.ram_mb
-    );
-    if !app.parts.is_empty() {
-        let _ = writeln!(extra, "\nLoaded parts:");
-        for (idx, part) in app.parts.iter().enumerate() {
-            let _ = writeln!(extra, "  {}. {} ({})", idx + 1, part.name, part.library);
-            for need in &part.needs {
-                let _ = writeln!(extra, "     - needs: {need}");
-            }
-        }
-    }
-    let _ = writeln!(extra, "\nDiagnostics ({}):", app.report.len());
-    if app.report.is_empty() {
-        let _ = writeln!(extra, "  Everything loaded as written.");
-    } else {
-        for entry in &app.report {
-            let _ = writeln!(extra, "  - {entry}");
-        }
-    }
-    let _ = writeln!(extra, "\nLibrary scan ({} folders):", app.folders.len());
-    if app.folders.is_empty() {
-        let _ = writeln!(extra, "  No library folder: none added and none found.");
-    }
-    for f in &app.folders {
-        let auto = if f.auto { " [auto]" } else { "" };
-        let _ = writeln!(extra, "  - {}{auto}: {}", f.path, f.status);
-        if let Some(hint) = &f.hint {
-            let _ = writeln!(extra, "      {hint}");
-        }
-    }
-    if !app.scan_issues.is_empty() {
-        let _ = writeln!(extra, "  Could not read ({}):", app.scan_issues.len());
-        for issue in &app.scan_issues {
-            let _ = writeln!(extra, "    - {issue}");
-        }
-    }
-    if app.view.report_developer && !app.report_latent.is_empty() {
-        let _ = writeln!(
-            extra,
-            "\nDeveloper / Latent Diagnostics ({}):",
-            app.report_latent.len()
-        );
-        for entry in &app.report_latent {
-            let _ = writeln!(extra, "  - {entry}");
-        }
-    }
-    format!(
-        "KONTRA Diagnostics Report\n{}",
-        format_bundle(&info, Some(&extra))
-    )
 }
 
 /// Opens KONTRA's log directory in the platform's file manager off the UI thread.
@@ -3769,6 +3744,7 @@ mod tests {
             revision: 3,
             path: None,
             source: None,
+            preferred_container: None,
             tree: Some(Arc::new(tree)),
             tree_revision: 3,
             patches: Vec::new(),
@@ -3790,6 +3766,8 @@ mod tests {
             needs: Default::default(),
             diag_visible: Default::default(),
             diag_latent: Default::default(),
+            script_issues: Default::default(),
+            health_summary: None,
             editor: Default::default(),
             bank_program: None,
             bank_programs: Default::default(),
@@ -3845,6 +3823,7 @@ mod tests {
             revision: 1,
             path: None,
             source: None,
+            preferred_container: None,
             tree: Some(Arc::new(tree)),
             tree_revision: 1,
             patches: Vec::new(),
@@ -3866,6 +3845,8 @@ mod tests {
             needs: Default::default(),
             diag_visible: Default::default(),
             diag_latent: Default::default(),
+            script_issues: Default::default(),
+            health_summary: None,
             editor: Default::default(),
             bank_program: None,
             bank_programs: Default::default(),
@@ -3947,6 +3928,7 @@ mod tests {
             generation: 1,
             path: None,
             source: None,
+            preferred_container: None,
             tree: None,
             tree_revision: 0,
             patches: Vec::new(),
@@ -3975,6 +3957,8 @@ mod tests {
             needs: Arc::default(),
             diag_visible: Arc::default(),
             diag_latent: Arc::default(),
+            script_issues: Arc::default(),
+            health_summary: None,
             bank_program: None,
             bank_programs: Arc::default(),
             cc_learn_armed: None,
@@ -4015,6 +3999,7 @@ mod tests {
             generation: 7,
             path: None,
             source: None,
+            preferred_container: None,
             tree: None,
             tree_revision: 0,
             patches: Vec::new(),
@@ -4043,6 +4028,8 @@ mod tests {
             needs: Arc::default(),
             diag_visible: Arc::default(),
             diag_latent: Arc::default(),
+            script_issues: Arc::default(),
+            health_summary: None,
             bank_program: None,
             bank_programs: Arc::default(),
             cc_learn_armed: None,
@@ -4230,7 +4217,11 @@ mod tests {
 
         let default_txt = format_diagnostics_report(&app);
         assert!(default_txt.contains("samples not found"));
-        assert!(!default_txt.contains("ignored group.midi_channel"));
+        assert!(
+            default_txt.contains("Skipped / Latent Diagnostics (1):"),
+            "copied/saved report must always include skipped/latent diagnostics even when Developer toggle is off"
+        );
+        assert!(default_txt.contains("ignored group.midi_channel"));
 
         app.view.report_developer = true;
         let dev_txt = format_diagnostics_report(&app);
@@ -4264,7 +4255,8 @@ mod tests {
         assert!(txt.contains("Library scan (2 folders):"), "{txt}");
         assert!(txt.contains("/mnt/hdd/Kontakt [auto]: can't read: permission denied"));
         assert!(txt.contains("flatpak override --user --filesystem=/mnt/hdd/Kontakt x"));
-        assert!(txt.contains("/home/u/Libs: 2 libraries found"));
+        assert!(txt.contains("~/Libs: 2 libraries found"), "{txt}");
+        assert!(!txt.contains("/home/u/Libs"), "{txt}");
         assert!(txt.contains("Could not read (1):"));
         let none = format_diagnostics_report(&App::default());
         assert!(none.contains("No library folder: none added and none found."));
@@ -4296,6 +4288,7 @@ mod tests {
                 generation,
                 path: None,
                 source: None,
+                preferred_container: None,
                 tree: Some(Arc::new(tree)),
                 tree_revision: 0,
                 patches: Vec::new(),
@@ -4318,6 +4311,8 @@ mod tests {
                 needs: Arc::default(),
                 diag_visible: Arc::default(),
                 diag_latent: Arc::default(),
+                script_issues: Arc::default(),
+                health_summary: None,
                 bank_program: None,
                 bank_programs: Arc::default(),
                 cc_learn_armed: None,
@@ -4718,6 +4713,7 @@ mod tests {
                 generation: 1,
                 path: None,
                 source: None,
+                preferred_container: None,
                 tree: None,
                 tree_revision: 0,
                 patches: Vec::new(),
@@ -4746,6 +4742,8 @@ mod tests {
                 needs: Arc::default(),
                 diag_visible: Arc::default(),
                 diag_latent: Arc::default(),
+                script_issues: Arc::default(),
+                health_summary: None,
                 editor: Default::default(),
                 bank_program: None,
                 bank_programs: Arc::default(),
@@ -5239,6 +5237,7 @@ mod tests {
             generation: 1,
             path: None,
             source: None,
+            preferred_container: None,
             tree: Some(Arc::clone(&base_arc)),
             tree_revision: 1,
             patches: Vec::new(),
@@ -5261,6 +5260,8 @@ mod tests {
             needs: Arc::default(),
             diag_visible: Arc::default(),
             diag_latent: Arc::default(),
+            script_issues: Arc::default(),
+            health_summary: None,
             editor: Default::default(),
             bank_program: None,
             bank_programs: Arc::default(),

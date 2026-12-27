@@ -1569,8 +1569,12 @@ fn render_planned_page(
         let group = groups.entry(host).or_default();
         group.push(place_at(el, slot.place_x as f32, slot.place_y as f32));
         let is_scroll = wd.viewport.is_some();
-        let is_clip_panel =
-            matches!(wd.kind, Kind::Panel) && slot.rect.width > 0. && slot.rect.height > 0.;
+        // KSP / `.nckp` faces use `ZOrder::Global` where `ui_panel` never clips
+        // children and children participate directly in global `draw_order` / `Z_LAYER`.
+        let is_clip_panel = tree.z_order != model::ZOrder::Global
+            && matches!(wd.kind, Kind::Panel)
+            && slot.rect.width > 0.
+            && slot.rect.height > 0.;
         if is_scroll || is_clip_panel {
             clip_panels.insert(n);
             regions.push((

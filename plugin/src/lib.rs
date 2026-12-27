@@ -9,6 +9,7 @@
 //! behind a mutex the audio thread never sees.
 
 mod align;
+mod diagnostics_report;
 mod editor;
 mod folder;
 mod follow;
@@ -1990,6 +1991,11 @@ impl BackgroundTask for Tick {
             || (open_epoch.is_some() && p.shared.report_open.load(Ordering::Acquire));
         if rack.perf_profiling() != want_profiling {
             rack.set_perf_profiling(want_profiling);
+            if want_profiling {
+                for slot in 0..rack.parts().len() {
+                    rack.request_telemetry_refresh(slot);
+                }
+            }
         }
         // Clear any deferred wake before draining requests so work queued
         // concurrently after this point still triggers a follow-up tick.

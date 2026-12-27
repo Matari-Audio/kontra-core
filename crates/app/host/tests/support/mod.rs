@@ -898,6 +898,7 @@ pub fn make_part(name: &str) -> Part {
         editor_state: Default::default(),
         path: None,
         source: None,
+        preferred_container: None,
         recall: kontra_engine::Recall::Restart,
         name: name.into(),
         diagnostics: vec![],

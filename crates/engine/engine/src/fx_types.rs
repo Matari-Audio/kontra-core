@@ -1,6 +1,8 @@
 //! Effects a script loads into a slot by type (`$ENGINE_PAR_EFFECT_TYPE` /
 //! `EFFECT_SUBTYPE`: [`ir::SlotType`]) or convolution IR response (`load_ir_sample`).
 
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+
 use kontra_ir as ir;
 
 use crate::queue::Exit;
@@ -9,6 +11,104 @@ use crate::script::Kind;
 use crate::{Engine, Plan, Response};
 
 pub(crate) const REQUESTS: usize = 16;
+
+/// High-bit sentinel in `EffectRequest::response` indicating an external disk IR
+/// path staged in the lock-free [`DISK_IR_POOL`] (zero audio-thread allocs/I/O,
+/// preserving exact `EffectRequest` field layout for host callers).
+pub(crate) const DISK_IR_TAG: u16 = 0x8000;
+const DISK_IR_SLOTS: usize = 256;
+const DISK_IR_MAX_BYTES: usize = 512;
+
+struct DiskIrSlot {
+    seq: AtomicU32,
+    tag: AtomicU16,
+    len: AtomicU16,
+    bytes: [AtomicU8; DISK_IR_MAX_BYTES],
+}
+
+impl DiskIrSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            tag: AtomicU16::new(0),
+            len: AtomicU16::new(0),
+            bytes: [const { AtomicU8::new(0) }; DISK_IR_MAX_BYTES],
+        }
+    }
+}
+
+static DISK_IR_NEXT: AtomicUsize = AtomicUsize::new(0);
+static DISK_IR_POOL: [DiskIrSlot; DISK_IR_SLOTS] = [const { DiskIrSlot::new() }; DISK_IR_SLOTS];
+
+/// Stages a disk IR path name in the lock-free static pool for off-thread
+/// [`Prepared::new`] resolution. Strictly real-time safe: zero heap allocation,
+/// zero locks, zero filesystem I/O.
+pub(crate) fn stage_disk_ir_name(name: &str) -> Option<u16> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > DISK_IR_MAX_BYTES {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let ticket = DISK_IR_NEXT.fetch_add(1, Ordering::Relaxed);
+    let tag = ((ticket >> 8) as u16) & 0x7F;
+    for probe in 0..8 {
+        let idx = ticket.wrapping_add(probe) & (DISK_IR_SLOTS - 1);
+        let Some(slot) = DISK_IR_POOL.get(idx) else {
+            continue;
+        };
+        let s = slot.seq.load(Ordering::Acquire);
+        if (s & 1) != 0 {
+            continue;
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            continue;
+        }
+        slot.tag.store(tag, Ordering::Relaxed);
+        slot.len.store(bytes.len() as u16, Ordering::Relaxed);
+        for (dst, &b) in slot.bytes.iter().zip(bytes) {
+            dst.store(b, Ordering::Relaxed);
+        }
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        return Some(DISK_IR_TAG | (tag << 8) | (idx as u16));
+    }
+    None
+}
+
+/// Reads back a staged disk IR name off the audio thread.
+pub(crate) fn read_disk_ir_name(handle: u16) -> Option<String> {
+    if (handle & DISK_IR_TAG) == 0 {
+        return None;
+    }
+    let idx = usize::from(handle & 0xFF);
+    let want_tag = (handle >> 8) & 0x7F;
+    let slot = DISK_IR_POOL.get(idx)?;
+    let mut buf = [0u8; DISK_IR_MAX_BYTES];
+    for _ in 0..8 {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let tag = slot.tag.load(Ordering::Relaxed);
+        let len = usize::from(slot.len.load(Ordering::Relaxed)).min(DISK_IR_MAX_BYTES);
+        for (dst, src) in buf.iter_mut().zip(slot.bytes.iter()).take(len) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            if tag != want_tag {
+                return None;
+            }
+            return std::str::from_utf8(buf.get(..len)?).ok().map(str::to_owned);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectRequest {
@@ -45,6 +145,27 @@ impl Prepared {
     #[must_use]
     pub fn new(request: EffectRequest, plan: Option<&Plan>, rate: u32) -> Self {
         let response = request.response.and_then(|(index, law)| {
+            if let Some(name) = read_disk_ir_name(index) {
+                let responses = plan.map_or(&[][..], |p| &p.responses[..]);
+                let script = plan.and_then(|p| p.scripts.get(usize::from(request.script)));
+                return match kontra_racks::bus::locate_ir_sample(responses, &name, script) {
+                    Ok(fi) => {
+                        let (rname, sample) = responses.get(fi)?;
+                        Some((
+                            rname.clone(),
+                            law,
+                            crate::response(sample, &law, rate).ok()?,
+                        ))
+                    }
+                    Err(Some(path)) => {
+                        let path_str = path.to_str()?;
+                        let key = path_str.to_lowercase();
+                        let owned = crate::zone_edits::describe(path_str)?;
+                        Some((key, law, crate::response(&owned, &law, rate).ok()?))
+                    }
+                    Err(None) => None,
+                };
+            }
             let (name, sample) = plan?.responses.get(usize::from(index))?;
             Some((name.clone(), law, crate::response(sample, &law, rate).ok()?))
         });
@@ -459,7 +580,7 @@ impl Engine {
         find_slot_entry(&shapes.subtypes, at, slot)
     }
 
-    pub(crate) fn effect_type(&mut self, group: i32, slot: i32, generic: i32) -> Option<i32> {
+    pub(crate) fn effect_type(&self, group: i32, slot: i32, generic: i32) -> Option<i32> {
         let at = crate::knobs::rack_at(group, generic)?;
         let types = &self.plan.slot_shapes.types;
         if let Some(ty) = self.loaded_type(at, slot) {
@@ -470,7 +591,7 @@ impl Engine {
             .iter()
             .find(|t| !t.subtype && t.effect.is_none())
             .map(|t| t.kind);
-        match self.slot_mut(group, slot, generic)? {
+        match self.slot_ref(group, slot, generic)? {
             Some(_) => saved,
             None => none,
         }

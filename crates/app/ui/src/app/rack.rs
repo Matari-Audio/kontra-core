@@ -14,7 +14,7 @@ use morf::prelude::*;
 
 use super::browser::Carried;
 use super::part::Stage;
-use super::{Action, App, Part, Presentation, db, part};
+use super::{Action, App, Part, Presentation, ScriptIssue, Tab, db, part};
 use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color};
 
 const ROW: f32 = CONTROL + 2. * TIGHT;
@@ -126,10 +126,18 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .when(over, |e| ui::framed(&t, e))
             .id(id),
         );
+        let has_warning = app.parts.get(n).is_some_and(Part::has_health_warning);
+        let banner_h = if has_warning {
+            strips.push(morf_kit::rule(&t));
+            strips.push(warning_banner(ui, &t, app, n, out));
+            CONTROL + HAIR
+        } else {
+            0.
+        };
         if open && let Some(p) = app.parts.get_mut(n) {
             // The next part's header, or the row that adds one, stays in view.
             let next = if app.single { 0. } else { ROW + HAIR };
-            let below = (rack_h - tall - HAIR - next).max(0.);
+            let below = (rack_h - tall - banner_h - HAIR - next).max(0.);
             strips.push(part::view(
                 ui,
                 p,
@@ -722,32 +730,82 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
                 .tip(art),
         );
     }
-    if !p.needs.is_empty() {
+    if p.has_health_warning() {
         let id = format!("part-{n}-needs");
-        let r = icon_button(
-            ui,
-            id.clone(),
-            Icon::Warning,
-            "What it needs to play fully",
-            false,
-        );
+        let tip = p
+            .health_warning_summary()
+            .unwrap_or_else(|| "What it needs to play fully".to_owned());
+        let r = icon_button(ui, id.clone(), Icon::Warning, &tip, false);
         items.push(r.el);
         if toggle_popup(ui, menu, &id, r.changed) {
-            let lines: Vec<El> = p
-                .needs
-                .iter()
-                .map(|l| ink_cap(l.clone()).wrap_text().w(TEXT * 22.))
+            let mut popup_lines = Vec::new();
+            for issue in p.script_issues.iter().filter(|s| s.is_problem()) {
+                popup_lines.push(format_script_issue_line(issue));
+            }
+            if let Some(health) = &p.health_summary {
+                let dropped = health.dropped_zones();
+                if dropped > 0 {
+                    popup_lines.push(format!(
+                        "Zones: {} / {} prepared ({dropped} dropped)",
+                        health.zones_prepared, health.zones_translated
+                    ));
+                }
+                for (reason, count) in &health.unprepared_reasons {
+                    popup_lines.push(format!("Unprepared ({count}): {reason}"));
+                }
+                for file in &health.missing_files {
+                    popup_lines.push(format!("Missing asset: {file}"));
+                }
+            }
+            for need in &p.needs {
+                if !popup_lines.contains(need) {
+                    popup_lines.push(need.clone());
+                }
+            }
+            let lines: Vec<El> = popup_lines
+                .into_iter()
+                .map(|l| ink_cap(l).wrap_text().w(TEXT * 22.))
                 .collect();
+            let view_btn = ui::press(
+                ui,
+                t,
+                format!("{id}-report"),
+                None,
+                "View Report",
+                PressTone::Primary,
+            );
+            if view_btn.changed {
+                view.tab = Tab::Report;
+                *menu = None;
+            }
+            let copy_btn = ui::press(
+                ui,
+                t,
+                format!("{id}-copy"),
+                None,
+                "Copy Report",
+                PressTone::Quiet,
+            );
+            if copy_btn.changed {
+                out.push(Action::CopyDiagnostics);
+            }
+            let actions_row = htight([view_btn.el, copy_btn.el]).pad(TIGHT);
             items.push(
                 ui::region(
                     t,
                     Plane::Popup,
-                    vtight(lines)
-                        .pad(TIGHT)
-                        .scroll()
-                        .max_w(TEXT * 24.)
-                        .max_h(TEXT * 20.)
-                        .id(format!("{id}-list")),
+                    ui::down(
+                        t,
+                        [
+                            vtight(lines)
+                                .pad(TIGHT)
+                                .scroll()
+                                .max_w(TEXT * 24.)
+                                .max_h(TEXT * 20.)
+                                .id(format!("{id}-list")),
+                            actions_row,
+                        ],
+                    ),
                 )
                 .pin(Pin::to(&id).below())
                 .id(format!("{id}-popup")),
@@ -793,6 +851,110 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
     }
     items.push(v.el);
     htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0)
+}
+
+fn format_script_issue_line(issue: &ScriptIssue) -> String {
+    let slot_num = issue.slot + 1;
+    let name = if issue.name.is_empty() {
+        "Script"
+    } else {
+        issue.name.as_str()
+    };
+    let dialect = if issue.dialect.is_empty() {
+        "Script"
+    } else {
+        issue.dialect.as_str()
+    };
+    if issue.is_compile_error() {
+        if issue.detail.is_empty() {
+            format!("Slot {slot_num} ({name}, {dialect}): FAILED to compile")
+        } else {
+            format!(
+                "Slot {slot_num} ({name}, {dialect}): FAILED — {}",
+                issue.detail
+            )
+        }
+    } else if issue.is_runtime_fault() {
+        let count = issue.fault_count.max(1);
+        let noun = if count == 1 {
+            "runtime fault"
+        } else {
+            "runtime faults"
+        };
+        if issue.detail.is_empty() {
+            format!("Slot {slot_num} ({name}, {dialect}): {count} {noun}")
+        } else {
+            format!(
+                "Slot {slot_num} ({name}, {dialect}): {count} {noun} — {}",
+                issue.detail
+            )
+        }
+    } else if issue.detail.is_empty() {
+        format!("Slot {slot_num} ({name}, {dialect}): {}", issue.status)
+    } else {
+        format!(
+            "Slot {slot_num} ({name}, {dialect}): {} — {}",
+            issue.status, issue.detail
+        )
+    }
+}
+
+fn warning_banner(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    n: usize,
+    out: &mut Vec<Action>,
+) -> El {
+    let (summary, severe) = app
+        .parts
+        .get(n)
+        .map(|p| {
+            (
+                p.health_warning_summary()
+                    .unwrap_or_else(|| "Load warnings".to_owned()),
+                p.has_script_compile_error(),
+            )
+        })
+        .unwrap_or_default();
+    let view_btn = ui::press(
+        ui,
+        t,
+        format!("part-{n}-view-report"),
+        None,
+        "View Report",
+        PressTone::Quiet,
+    );
+    if view_btn.changed {
+        app.view.tab = Tab::Report;
+    }
+    let copy_btn = ui::press(
+        ui,
+        t,
+        format!("part-{n}-copy-report"),
+        None,
+        "Copy Report",
+        PressTone::Quiet,
+    );
+    if copy_btn.changed {
+        out.push(Action::CopyDiagnostics);
+    }
+    let tone = if severe {
+        TextTone::Danger
+    } else {
+        TextTone::Warning
+    };
+    let icon_color = t.tone(if severe { Tone::Danger } else { Tone::Warning });
+    let start = hstrip([
+        glyph(Icon::Warning, TEXT, icon_color.into(), false),
+        ui::text(t, summary.clone(), TextSize::Caption, tone)
+            .grow(1)
+            .tip(summary),
+    ]);
+    let end = htight([view_btn.el, copy_btn.el]);
+    ui::head(t, Plane::Well, start, end)
+        .w(Len::Pct(100.))
+        .id(format!("part-{n}-warning-banner"))
 }
 
 fn foot(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> El {

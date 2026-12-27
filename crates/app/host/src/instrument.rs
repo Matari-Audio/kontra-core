@@ -73,6 +73,29 @@ pub struct BuildTimings {
     pub faces: Duration,
 }
 
+/// Compile and load status for one script slot of an instrument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptSlotStatus {
+    pub slot: usize,
+    pub name: String,
+    pub dialect: String,
+    pub compiled: bool,
+    pub error: Option<String>,
+    pub has_ui: bool,
+}
+
+/// Honest load summary counters for one instrument part.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartLoadSummary {
+    pub format: String,
+    pub groups: usize,
+    pub zones_translated: usize,
+    pub zones_prepared: usize,
+    pub unprepared_reasons: Vec<String>,
+    pub missing_samples: usize,
+    pub perfview_slots: Vec<usize>,
+}
+
 /// A plan ready for [`kontra_engine::Engine::new`], and what did not carry over.
 pub struct Loaded {
     pub timings: BuildTimings,
@@ -86,6 +109,17 @@ pub struct Loaded {
     pub symbols: Vec<Box<[Box<str>]>>,
     /// Per-compiled script slot metadata `(name, language, source)` for Editor Mode.
     pub script_meta: Vec<(String, String, String)>,
+    /// Per-script-slot load & compile status (includes both compiled and failed slots).
+    pub script_statuses: Vec<ScriptSlotStatus>,
+    /// Honest load summary counters (groups, translated vs prepared zones, missing samples).
+    pub load_summary: PartLoadSummary,
+    /// Shared missing-file log populated by [`crate::rack::DiskFiles`] during init/runtime.
+    pub missing_files: Arc<Mutex<Vec<String>>>,
+    /// Shared Kontakt resource container for `.nkr` array/MIDI fallback reads.
+    #[cfg(feature = "compat")]
+    pub resources: Option<Arc<Mutex<kontra_format_kontakt::Resources>>>,
+    /// Instrument's declared preferred resource container filename, if any.
+    pub preferred_container: Option<String>,
     pub lua_runtimes: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
     pub lua_slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
 }
@@ -429,6 +463,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let start = Instant::now();
     let (mut plan, mut diagnostics) = prepare(&instrument, rate, store, &|s| files.open(s));
     let prepare_time = start.elapsed();
+    let load_summary = summarize_load(&instrument, &plan, &diagnostics);
     if let Some(progress) = store.progress() {
         progress.set_stage(kontra_protocol::LoadStage::Scripts as u8);
     }
@@ -440,6 +475,15 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let mut pages = Vec::new();
     let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
     let mut script_meta = Vec::new();
+    let mut script_statuses = Vec::with_capacity(instrument.scripts.len());
+    let missing_files = Arc::new(Mutex::new(Vec::<String>::new()));
+    let preferred_container = instrument.preferred_container.clone();
+    #[cfg(feature = "compat")]
+    let resources = instrument.source_path.as_deref().map(|p| {
+        Arc::new(Mutex::new(
+            kontra_format_kontakt::Resources::open_preferring(p, preferred_container.as_deref()),
+        ))
+    });
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
@@ -453,10 +497,19 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let mut origin: Option<(bool, Option<PathBuf>)> = None;
 
     for (n, script) in instrument.scripts.iter().enumerate() {
+        let display_name = if script.name.is_empty() {
+            format!("Slot {}", n + 1)
+        } else {
+            script.name.clone()
+        };
         if script.dialect == ir::Dialect::Lua {
             COMPILES.fetch_add(1, Ordering::Relaxed);
             match kontra_lua::compile(&script.source, &lua_modules(script), &script.saved) {
                 Ok(mut compiled) => {
+                    let has_ui = !compiled.ui.widgets.is_empty()
+                        || compiled.ui.performance
+                        || compiled.ui.background.is_some()
+                        || compiled.ui.colour.is_some();
                     let runtime = compiled.enable_runtime();
                     runtime.set_sample_rate(rate);
                     lua_runtimes.push((runtime, lua_script_dir(script)));
@@ -478,7 +531,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                             diagnostics.push(ir::Diagnostic {
                                 impact: ir::Impact::Audible,
                                 feature: "script knob route to a missing control".into(),
-                                detail: format!("{}: {}", script.name, k.name),
+                                detail: format!("{display_name}: {}", k.name),
                             });
                         }
                     }
@@ -486,23 +539,38 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     planned.midi_channel = script.midi_channel;
                     plan.scripts.push(planned);
                     script_meta.push((
-                        if script.name.is_empty() {
-                            format!("Slot {}", n + 1)
-                        } else {
-                            script.name.clone()
-                        },
+                        display_name.clone(),
                         "Luau".to_owned(),
                         script.source.clone(),
                     ));
+                    script_statuses.push(ScriptSlotStatus {
+                        slot: n,
+                        name: display_name,
+                        dialect: "Luau".to_owned(),
+                        compiled: true,
+                        error: None,
+                        has_ui,
+                    });
                     symbols.push(Box::default());
                     #[cfg(feature = "compat")]
                     faces.push(None);
                 }
-                Err(e) => diagnostics.push(ir::Diagnostic {
-                    impact: ir::Impact::Broken,
-                    feature: "script compile".into(),
-                    detail: format!("{}: {e}", script.name),
-                }),
+                Err(e) => {
+                    let err_text = e.to_string();
+                    diagnostics.push(ir::Diagnostic {
+                        impact: ir::Impact::Broken,
+                        feature: "script compile".into(),
+                        detail: format!("slot {} ({display_name}): {err_text}", n + 1),
+                    });
+                    script_statuses.push(ScriptSlotStatus {
+                        slot: n,
+                        name: display_name,
+                        dialect: "Luau".to_owned(),
+                        compiled: false,
+                        error: Some(err_text),
+                        has_ui: false,
+                    });
+                }
             }
             continue;
         }
@@ -536,15 +604,18 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     if let Some(own) = &script.container {
                         planned.rc_folder = crate::script::folder(Some(own));
                     } else if script.source.contains("GET_FOLDER_RC_DIR") {
-                        planned.rc_folder = instrument.source_path.as_deref().and_then(|p| {
-                            crate::script::folder(
-                                kontra_format_kontakt::Resources::open(p)
-                                    .container_folder()
-                                    .as_deref(),
-                            )
+                        planned.rc_folder = resources.as_ref().and_then(|res| {
+                            let guard = res.lock().unwrap_or_else(PoisonError::into_inner);
+                            crate::script::folder(guard.container_folder().as_deref())
                         });
                     }
-                    planned.files = Some(Arc::new(crate::rack::DiskFiles::default()));
+                    planned.files = Some(Arc::new(crate::rack::DiskFiles {
+                        saves: None,
+                        rc: planned.rc_folder,
+                        data: crate::rack::data_folder(instrument.source_path.as_deref()),
+                        resources: resources.clone(),
+                        missing: Arc::clone(&missing_files),
+                    }));
                     planned.factory_folder = *factory_folder.get_or_insert_with(|| {
                         factory_folder_of(kontra_library::kontakt::candidates())
                     });
@@ -576,42 +647,64 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         }
                     }
                     plan.scripts.push(planned);
-                    script_meta.push((
-                        if script.name.is_empty() {
-                            format!("Slot {}", n + 1)
-                        } else {
-                            script.name.clone()
-                        },
-                        "KSP".to_owned(),
-                        source.into_owned(),
-                    ));
+                    script_meta.push((display_name.clone(), "KSP".to_owned(), source.into_owned()));
                     symbols.push(compiled.symbols.clone().into_boxed_slice());
                     let start = Instant::now();
                     let mut face = crate::ui::Face::of(&compiled, &script.data);
                     face.player = script.player;
+                    let has_ui =
+                        face.has_view() || face.has_native() || !compiled.controls.is_empty();
                     faces.push(Some(face));
                     faces_time += start.elapsed();
                     pages.push(None);
                     persist.push(crate::persist::Vars::of(n, &compiled));
+                    script_statuses.push(ScriptSlotStatus {
+                        slot: n,
+                        name: display_name,
+                        dialect: "KSP".to_owned(),
+                        compiled: true,
+                        error: None,
+                        has_ui,
+                    });
                 }
-                Err(e) => diagnostics.push(ir::Diagnostic {
-                    impact: ir::Impact::Broken,
-                    feature: "script compile".into(),
-                    detail: format!(
-                        "{}: {} at `{}`",
-                        script.name,
-                        e.message,
-                        line_at(&script.source, e.span.start as usize).trim()
-                    ),
-                }),
+                Err(e) => {
+                    let snippet = line_at(&script.source, e.span.start as usize).trim();
+                    let err_msg = if snippet.is_empty() {
+                        e.message.clone()
+                    } else {
+                        format!("{} at `{snippet}`", e.message)
+                    };
+                    diagnostics.push(ir::Diagnostic {
+                        impact: ir::Impact::Broken,
+                        feature: "script compile".into(),
+                        detail: format!("slot {} ({display_name}): {err_msg}", n + 1),
+                    });
+                    script_statuses.push(ScriptSlotStatus {
+                        slot: n,
+                        name: display_name,
+                        dialect: "KSP".to_owned(),
+                        compiled: false,
+                        error: Some(err_msg),
+                        has_ui: false,
+                    });
+                }
             }
         }
         #[cfg(not(feature = "compat"))]
         {
+            let err_msg = "KSP scripts require the `compat` feature".to_owned();
             diagnostics.push(ir::Diagnostic {
                 impact: ir::Impact::Audible,
-                feature: "KSP scripts require the `compat` feature".into(),
-                detail: script.name.clone(),
+                feature: err_msg.clone(),
+                detail: format!("slot {} ({display_name})", n + 1),
+            });
+            script_statuses.push(ScriptSlotStatus {
+                slot: n,
+                name: display_name,
+                dialect: "KSP".to_owned(),
+                compiled: false,
+                error: Some(err_msg),
+                has_ui: false,
             });
         }
     }
@@ -659,8 +752,111 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         persist,
         symbols,
         script_meta,
+        script_statuses,
+        load_summary,
+        missing_files,
+        #[cfg(feature = "compat")]
+        resources,
+        preferred_container,
         lua_runtimes,
         lua_slot_samples,
+    }
+}
+
+fn summarize_load(
+    instrument: &ir::Instrument,
+    plan: &Plan,
+    prepare_diagnostics: &[ir::Diagnostic],
+) -> PartLoadSummary {
+    let groups = instrument.groups.len();
+    let zones_translated: usize = instrument.groups.iter().map(|g| g.zones.len()).sum();
+    let zones_prepared = plan.zones.len();
+    let purged_zones: usize = instrument
+        .groups
+        .iter()
+        .filter(|g| g.purged)
+        .map(|g| g.zones.len())
+        .sum();
+    let mut missing_samples = 0usize;
+    let mut unprepared_reasons = Vec::new();
+    let mut push_reason = |reason: String| {
+        if !reason.is_empty() && !unprepared_reasons.contains(&reason) {
+            unprepared_reasons.push(reason);
+        }
+    };
+    if purged_zones > 0 {
+        push_reason(format!("{purged_zones} zone(s) in purged groups (dormant)"));
+    }
+    let mut bad_sample_ref = 0usize;
+    for group in instrument.groups.iter().filter(|g| !g.purged) {
+        let is_synth = group
+            .generator
+            .as_ref()
+            .is_some_and(ir::Generator::is_synth_without_sample);
+        if is_synth {
+            continue;
+        }
+        for z in &group.zones {
+            if z.sample >= instrument.samples.len() {
+                bad_sample_ref += 1;
+            }
+        }
+    }
+    if bad_sample_ref > 0 {
+        push_reason(format!(
+            "{bad_sample_ref} zone(s) with invalid sample index"
+        ));
+    }
+    for d in prepare_diagnostics {
+        if d.feature == "samples not found" {
+            let count = d
+                .detail
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<usize>().ok())
+                .unwrap_or(1);
+            missing_samples = missing_samples.saturating_add(count);
+        } else if d.feature == "sample-open" || d.feature == "sample-load" {
+            let first = d.detail.lines().next().unwrap_or("").trim();
+            push_reason(format!("{}: {first}", d.feature));
+        }
+    }
+    if missing_samples > 0 {
+        push_reason(format!("{missing_samples} sample file(s) not found"));
+    }
+    drop(push_reason);
+    let unaccounted = zones_translated.saturating_sub(zones_prepared.saturating_add(purged_zones));
+    if unaccounted > 0 && unprepared_reasons.is_empty() {
+        unprepared_reasons.push(format!(
+            "{unaccounted} zone(s) skipped during preparation (missing or unreadable samples)"
+        ));
+    }
+    let format = instrument
+        .source_path
+        .as_deref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|ext| match ext.to_ascii_lowercase().as_str() {
+            "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
+            "ufs" | "uvip" | "uvim" | "m5p" => "UVI",
+            "s20" | "sd3p" | "s3p" | "s3m" | "ezd" | "ezp" => "Toontrack",
+            "sfz" => "SFZ",
+            "sf2" | "sf2p" | "sf3" => "SF2",
+            "dspreset" => "DecentSampler",
+            "h2drumkit" => "Hydrogen",
+            "kontra" => "KONTRA",
+            _ => "Instrument",
+        })
+        .unwrap_or("Instrument")
+        .to_owned();
+    PartLoadSummary {
+        format,
+        groups,
+        zones_translated,
+        zones_prepared,
+        unprepared_reasons,
+        missing_samples,
+        perfview_slots: Vec::new(),
     }
 }
 

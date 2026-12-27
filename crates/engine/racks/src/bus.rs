@@ -863,6 +863,16 @@ pub struct BuiltChains {
     pub group_chain: Box<[Option<u16>]>,
     pub group_private: Box<[Option<u16>]>,
     pub group_moved: Box<[bool]>,
+    /// CSR offsets (`len == groups.len() + 1`) into `group_owned_chains` for O(1) `follow_groups`.
+    pub group_owned_off: Box<[u32]>,
+    /// Chain indices owned by each group (`c.owner() == Some(g)`).
+    pub group_owned_chains: Box<[u16]>,
+    /// Pre-allocated list of moved groups (capacity `groups.len()`, zero RT allocs).
+    pub moved_groups: Vec<usize>,
+    /// Pre-allocated list of awake/active chain indices (capacity `chains.len()`, zero RT allocs).
+    pub awake_chains: Vec<usize>,
+    /// Per-chain membership flag for `awake_chains`.
+    pub chain_awake: Box<[bool]>,
 }
 
 #[must_use]
@@ -872,6 +882,27 @@ pub fn build_chains_for(
     impulses: &[Option<Response>],
     bus_count: usize,
     has_graph: bool,
+    rate: u32,
+) -> BuiltChains {
+    build_chains_for_with_redirects(
+        groups,
+        voice_units,
+        impulses,
+        bus_count,
+        has_graph,
+        false,
+        rate,
+    )
+}
+
+#[must_use]
+pub fn build_chains_for_with_redirects(
+    groups: &[plan::Group],
+    voice_units: &[Arc<[Unit]>],
+    impulses: &[Option<Response>],
+    bus_count: usize,
+    has_graph: bool,
+    allow_own_twins: bool,
     rate: u32,
 ) -> BuiltChains {
     let group_split: Box<[Option<usize>]> = groups
@@ -940,7 +971,10 @@ pub fn build_chains_for(
         else {
             continue;
         };
-        if direct_out.is_some() {
+        // Exclusive per-group chains (`own.is_some()`) are retargeted in place via
+        // `retarget_group_chain` rather than eagerly cloning `bus_count` twin Racks,
+        // unless a script actually uses per-note `redirect_output` across buses.
+        if direct_out.is_some() || (own.is_some() && !allow_own_twins) {
             continue;
         }
         for bus in 0..bus_count {
@@ -973,12 +1007,46 @@ pub fn build_chains_for(
             u16::try_from(chains.len() - 1).ok()
         })
         .collect();
+    let mut counts = vec![0u32; groups.len()];
+    for chain in &chains {
+        if let Some(g) = chain.owner()
+            && let Some(c) = counts.get_mut(g)
+        {
+            *c += 1;
+        }
+    }
+    let mut group_owned_off = Vec::with_capacity(groups.len() + 1);
+    let mut total = 0u32;
+    for &c in &counts {
+        group_owned_off.push(total);
+        total += c;
+    }
+    group_owned_off.push(total);
+    let mut group_owned_chains = vec![0u16; total as usize];
+    let mut cursor = group_owned_off.clone();
+    for (ci, chain) in chains.iter().enumerate() {
+        if let Some(g) = chain.owner()
+            && let Some(pos) = cursor.get_mut(g)
+            && let Ok(ci16) = u16::try_from(ci)
+        {
+            if let Some(dst) = group_owned_chains.get_mut(*pos as usize) {
+                *dst = ci16;
+            }
+            *pos += 1;
+        }
+    }
+    let chain_count = chains.len();
     BuiltChains {
         group_split,
         chains,
         group_chain,
         group_private,
         group_moved: vec![false; groups.len()].into(),
+        group_owned_off: group_owned_off.into(),
+        group_owned_chains: group_owned_chains.into(),
+        moved_groups: Vec::with_capacity(groups.len()),
+        awake_chains: Vec::with_capacity(chain_count),
+        chain_awake: vec![false; chain_count].into(),
     }
 }
 
@@ -1890,5 +1958,75 @@ mod tests {
             buses[0].is_asleep(),
             "delay line must return to sleep once silent frames exceed max delay"
         );
+    }
+
+    #[test]
+    fn exclusive_group_racks_do_not_clone_bus_twins() {
+        let mut groups = Vec::with_capacity(200);
+        for g in 0..200 {
+            let mut grp = plan::Group::standard();
+            grp.bus = g % 17;
+            grp.amp_split = 0;
+            grp.inserts = vec![Some(ir::Effect {
+                kind: ir::EffectKind::Limiter(ir::Limiter {
+                    release_ms: 50.0,
+                    ceiling_db: -1.0,
+                    ..ir::Limiter::PEAK
+                }),
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            })];
+            groups.push(grp);
+        }
+        let voice_units: Vec<Arc<[Unit]>> = groups
+            .iter()
+            .map(|g| voice_rack::template(g, 48_000))
+            .collect();
+        let built = build_chains_for(&groups, &voice_units, &[], 17, false, 48_000);
+        assert_eq!(
+            built.chains.len(),
+            200,
+            "200 groups x 17 buses must allocate 200 exclusive chains, not 3400 twins (got {})",
+            built.chains.len()
+        );
+        assert_eq!(built.group_owned_off.len(), 201);
+        assert_eq!(built.group_owned_chains.len(), 200);
+        assert_eq!(built.awake_chains.capacity(), 200);
+        assert!(built.awake_chains.is_empty());
+    }
+
+    #[test]
+    fn exclusive_group_chains_build_bus_twins_when_redirect_output_is_enabled() {
+        let mut grp = plan::Group::standard();
+        grp.bus = 0;
+        grp.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Limiter(ir::Limiter {
+                ceiling_db: -1.0,
+                ..ir::Limiter::PEAK
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        let groups = vec![grp];
+        let voice_units: Vec<Arc<[Unit]>> = groups
+            .iter()
+            .map(|g| voice_rack::template(g, 48_000))
+            .collect();
+        let built =
+            build_chains_for_with_redirects(&groups, &voice_units, &[], 4, false, true, 48_000);
+        assert_eq!(built.chains.len(), 4);
+        let base = usize::from(built.group_chain[0].unwrap());
+        for target_bus in 0..4 {
+            let found = crate::chain::on_bus(&built.chains, base, target_bus);
+            assert!(
+                found.is_some(),
+                "per-note redirect to bus {target_bus} must retain exclusive group wet insert rack"
+            );
+            let idx = found.unwrap();
+            assert!(built.chains[idx].group.is_some());
+            assert_eq!(built.chains[idx].bus, target_bus);
+        }
     }
 }

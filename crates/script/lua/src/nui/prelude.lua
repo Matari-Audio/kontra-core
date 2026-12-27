@@ -321,10 +321,36 @@ function ui.is_enabled()
 		return true
 	end)
 end
+__warnings = {}
+local warned = {}
+local function warn_missing(ns, k)
+	local msg = ns .. "." .. tostring(k) .. " is not provided"
+	if not warned[msg] then
+		warned[msg] = true
+		__warnings[#__warnings + 1] = msg
+	end
+end
+
+local function make_ui_stub(name)
+	local stub = { __primitive = name, __stub = true }
+	setmetatable(stub, {
+		__call = function()
+			return nil
+		end,
+		__index = function(_, sub)
+			warn_missing("native_ui." .. name, sub)
+			return make_ui_stub(name .. "." .. tostring(sub))
+		end,
+	})
+	return stub
+end
+
 function ui.resign_focus() end
 setmetatable(ui, {
 	__index = function(_, k)
-		error("native_ui." .. tostring(k) .. " is not provided", 2)
+		local name = tostring(k)
+		warn_missing("native_ui", name)
+		return make_ui_stub(name)
 	end,
 })
 
@@ -474,7 +500,10 @@ local util = {
 }
 setmetatable(util, {
 	__index = function(_, k)
-		error("native_ui_util." .. tostring(k) .. " is not provided", 2)
+		warn_missing("native_ui_util", k)
+		return function()
+			return nil
+		end
 	end,
 })
 __builtins = { native_ui = ui, native_ui_util = util, kontakt = kontakt }
@@ -685,6 +714,8 @@ local function plain(v, path, context, reactive)
 	end
 	if type(v) == "function" then
 		return { __callback = alloc_cb(v) }
+	elseif type(v) == "table" and v.__stub then
+		return nil
 	elseif type(v) == "table" and not v.__color then
 		local out = {}
 		for k, x in pairs(v) do

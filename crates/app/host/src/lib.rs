@@ -7,6 +7,7 @@ pub mod browser;
 pub mod channel_mixer;
 pub mod edit;
 pub mod instrument;
+pub use instrument::{PartLoadSummary, ScriptSlotStatus};
 #[cfg(feature = "compat")]
 pub mod k8_tools;
 pub mod kinds;

@@ -253,6 +253,87 @@ impl Format {
     }
 }
 
+/// Per-slot script compilation or runtime fault status surfaced in the plugin UI
+/// and 1-click compatibility report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScriptIssue {
+    /// 0-based script slot index.
+    pub slot: usize,
+    /// Human-readable script slot name (e.g. `"Main"`, `"FX"`).
+    pub name: String,
+    /// Script dialect label (e.g. `"KSP"`, `"Luau"`).
+    pub dialect: String,
+    /// Normalized status label: `"compile error"`, `"runtime fault"`, or `"ok"`.
+    pub status: String,
+    /// Exact compile error or last runtime error message, if any.
+    pub detail: String,
+    /// Total runtime fault count recorded on this slot.
+    pub fault_count: u64,
+    /// Structured runtime fault breakdown `(kind, count)` (e.g. `("out_of_range", 3)`).
+    pub fault_breakdown: Vec<(String, u64)>,
+}
+
+impl ScriptIssue {
+    /// True when this script slot failed to compile or parse.
+    #[must_use]
+    pub fn is_compile_error(&self) -> bool {
+        self.status.eq_ignore_ascii_case("compile error")
+    }
+
+    /// True when this script slot recorded runtime faults.
+    #[must_use]
+    pub fn is_runtime_fault(&self) -> bool {
+        self.status.eq_ignore_ascii_case("runtime fault") || self.fault_count > 0
+    }
+
+    /// True when this script slot is not healthy (`compile error`, `runtime fault`,
+    /// or any non-`"ok"` non-empty status).
+    #[must_use]
+    pub fn is_problem(&self) -> bool {
+        self.is_compile_error()
+            || self.is_runtime_fault()
+            || (!self.status.is_empty() && !self.status.eq_ignore_ascii_case("ok"))
+    }
+}
+
+/// Lightweight per-part load & runtime health snapshot surfaced in the part warning
+/// banner, Report tab, multi-slot PerfView selector, and exported diagnostics report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PartHealth {
+    /// Detected instrument format label (e.g. `"Kontakt NKI"`, `"UVI"`, `"SFZ"`).
+    pub format_label: String,
+    /// Total groups in the loaded instrument.
+    pub groups: usize,
+    /// Total zones translated from the source instrument.
+    pub zones_translated: usize,
+    /// Total zones successfully prepared for audio playback.
+    pub zones_prepared: usize,
+    /// Reasons zones were dropped or unprepared: `(reason, count)`.
+    pub unprepared_reasons: Vec<(String, usize)>,
+    /// Missing audio samples, convolution IRs, or unresolved UI assets.
+    pub missing_files: Vec<String>,
+    /// Available `make_perfview` script slots: `(slot_index, label)`.
+    pub perf_slots: Vec<(usize, String)>,
+    /// Currently active performance view script slot index.
+    pub active_perf_slot: usize,
+}
+
+impl PartHealth {
+    /// Number of translated zones that were not prepared for playback.
+    #[must_use]
+    pub fn dropped_zones(&self) -> usize {
+        self.zones_translated.saturating_sub(self.zones_prepared)
+    }
+
+    /// True when this part has dropped/unprepared zones or missing files/assets.
+    #[must_use]
+    pub fn has_issues(&self) -> bool {
+        self.dropped_zones() > 0
+            || !self.unprepared_reasons.is_empty()
+            || !self.missing_files.is_empty()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Part {
     pub name: String,
@@ -296,6 +377,86 @@ pub struct Part {
     pub cc_learn_armed: Option<(String, Option<usize>)>,
     /// Bound MIDI CC assignments `(widget_name, cell, cc_number)` on this part.
     pub cc_bindings: Vec<(String, Option<usize>, u8)>,
+    /// Per-slot script compilation & runtime fault status.
+    pub script_issues: Vec<ScriptIssue>,
+    /// Structured per-part load & runtime health snapshot.
+    pub health_summary: Option<PartHealth>,
+}
+
+impl Part {
+    /// True when this part has any user-visible warning: `needs`, failing/faulting
+    /// script slots, unprepared/dropped zones, or missing files/assets.
+    #[must_use]
+    pub fn has_health_warning(&self) -> bool {
+        !self.needs.is_empty()
+            || self.script_issues.iter().any(ScriptIssue::is_problem)
+            || self
+                .health_summary
+                .as_ref()
+                .is_some_and(PartHealth::has_issues)
+    }
+
+    /// True when any script slot failed to compile (highest severity tone).
+    #[must_use]
+    pub fn has_script_compile_error(&self) -> bool {
+        self.script_issues.iter().any(ScriptIssue::is_compile_error)
+    }
+
+    /// Concise honest one-line summary for the part warning banner / badge, or
+    /// `None` when the part has no warnings.
+    #[must_use]
+    pub fn health_warning_summary(&self) -> Option<String> {
+        if !self.has_health_warning() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let compile_errs = self
+            .script_issues
+            .iter()
+            .filter(|s| s.is_compile_error())
+            .count();
+        if compile_errs == 1 {
+            parts.push("1 script failed to compile".to_owned());
+        } else if compile_errs > 1 {
+            parts.push(format!("{compile_errs} scripts failed to compile"));
+        }
+        let runtime_faults: u64 = self
+            .script_issues
+            .iter()
+            .filter(|s| s.is_runtime_fault())
+            .map(|s| s.fault_count.max(1))
+            .sum();
+        if runtime_faults == 1 {
+            parts.push("1 runtime fault".to_owned());
+        } else if runtime_faults > 1 {
+            parts.push(format!("{runtime_faults} runtime faults"));
+        }
+        if let Some(health) = &self.health_summary {
+            let missing = health.missing_files.len();
+            if missing == 1 {
+                parts.push("1 missing asset".to_owned());
+            } else if missing > 1 {
+                parts.push(format!("{missing} missing assets"));
+            }
+            let dropped = health.dropped_zones();
+            let unprepared: usize = health.unprepared_reasons.iter().map(|(_, n)| *n).sum();
+            let dropped_count = dropped.max(unprepared);
+            if dropped_count == 1 {
+                parts.push("1 dropped zone".to_owned());
+            } else if dropped_count > 1 {
+                parts.push(format!("{dropped_count} dropped zones"));
+            }
+        }
+        if parts.is_empty() && !self.needs.is_empty() {
+            let n = self.needs.len();
+            parts.push(if n == 1 {
+                "1 load warning".to_owned()
+            } else {
+                format!("{n} load warnings")
+            });
+        }
+        Some(parts.join(" · "))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -874,6 +1035,11 @@ pub enum Action {
     CancelScan,
     Scale(u32),
     CopyDiagnostics,
+    /// Saves the full sanitized compatibility report directly into KONTRA's log
+    /// folder as `kontra-report-<timestamp>.txt` off the UI thread.
+    SaveDiagnostics,
+    /// Switches the active `make_perfview` performance view script slot on `(part, slot)`.
+    SelectPerfSlot(usize, usize),
     ExportReport,
     LogFolder,
     Refresh,

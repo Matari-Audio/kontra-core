@@ -915,6 +915,7 @@ impl Rack {
         let info = Part {
             path: None,
             source: None,
+            preferred_container: None,
             recall: kontra_engine::Recall::Restart,
             name,
             diagnostics: Vec::new(),
@@ -5047,6 +5048,7 @@ mod lane_d_tests {
             editor_state: es,
             path: None,
             source: None,
+            preferred_container: None,
             recall: kontra_engine::Recall::Restart,
             name: "LaneD".into(),
             diagnostics: vec![],

@@ -1368,10 +1368,21 @@ impl Engine {
                 call.text_out.set_str_cut(name);
                 HostValue::Text
             },
-            Action::PurgeGroup => match u32::try_from(int(0)) {
-                Ok(group) if int(1) != 0 => self.unpurge(group),
-                Ok(group) => self.purge(group),
-                Err(_) => self.start_async(Exit::Done),
+            Action::PurgeGroup => {
+                let grp = int(0);
+                if grp == kontra_vm::event::ALL_GROUPS {
+                    if int(1) != 0 {
+                        self.unpurge_all()
+                    } else {
+                        self.purge_all()
+                    }
+                } else {
+                    match u32::try_from(grp) {
+                        Ok(group) if int(1) != 0 => self.unpurge(group),
+                        Ok(group) => self.purge(group),
+                        Err(_) => self.start_async(Exit::Done),
+                    }
+                }
             },
             Action::AsyncId => self.ids.async_done,
             Action::AsyncExitStatus => self.ids.async_exit == Exit::Done,

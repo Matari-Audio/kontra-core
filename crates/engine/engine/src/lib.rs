@@ -244,6 +244,8 @@ pub struct Engine {
     zone_edits: Vec<ZoneEdit>,
     /// `purge_group(g, 1)` of dormant groups waiting for the host (zone_edits.rs).
     unpurges: Vec<Unpurge>,
+    /// Per-group O(1) membership bitset for `unpurges` (zero RT allocs).
+    unpurge_queued: Box<[bool]>,
     purges: Vec<Purge>,
     group_evicted: Box<[bool]>,
     /// Per script slot, the edits refused because that queue was full.
@@ -480,6 +482,16 @@ pub struct Engine {
     group_private: Box<[Option<u16>]>,
     /// Per group, whether its inserts were written since the last span.
     group_moved: Box<[bool]>,
+    /// Pre-allocated list of groups marked dirty in `group_moved` (O(1) `follow_groups`).
+    moved_groups: Vec<usize>,
+    /// CSR offsets (`len == groups.len() + 1`) into `group_owned_chains`.
+    group_owned_off: Box<[u32]>,
+    /// Chain indices owned by each group (`c.owner() == Some(g)`).
+    group_owned_chains: Box<[u16]>,
+    /// Pre-allocated active/awake chain indices for O(awake) `mix_chains`.
+    awake_chains: Vec<usize>,
+    /// Per-chain O(1) membership flag for `awake_chains`.
+    chain_awake: Box<[bool]>,
     groups_moved: bool,
     /// Pre-indexed `(group, hash(mod_name)) -> slot` table for `FindMod`.
     mod_name_index: kontra_behaviour::mod_pars::ModNameIndex,
@@ -968,8 +980,9 @@ impl Engine {
             bus_outputs: vec![None; buses.len()].into_boxed_slice(),
             recall_epoch: 0,
             zone_edits: Vec::with_capacity(zone_edits::ZONE_EDITS),
-            unpurges: Vec::with_capacity(16),
-            purges: Vec::with_capacity(16),
+            unpurges: Vec::with_capacity(group_evicted.len().max(256)),
+            unpurge_queued: vec![false; group_evicted.len()].into_boxed_slice(),
+            purges: Vec::with_capacity(group_evicted.len().max(256)),
             group_evicted,
             zone_refused: vec![0; script_count].into(),
             block_end: SampleTime(0),
@@ -1086,6 +1099,11 @@ impl Engine {
             group_chain: Box::new([]),
             group_private: Box::new([]),
             group_moved: Box::new([]),
+            moved_groups: Vec::new(),
+            group_owned_off: Box::new([]),
+            group_owned_chains: Box::new([]),
+            awake_chains: Vec::new(),
+            chain_awake: Box::new([]),
             live_end: 0,
             slot_queues: admit::Queues::new(pool),
             group_slots: refresh::GroupSlots::new(groups, pool),

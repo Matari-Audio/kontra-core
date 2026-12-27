@@ -265,7 +265,7 @@ fn is_matrix_effect(kind: &ir::EffectKind) -> bool {
 }
 
 /// Whether `kind` has an inline per-voice unit in [`unit`].
-fn supported(kind: &ir::EffectKind) -> bool {
+pub(crate) fn supported(kind: &ir::EffectKind) -> bool {
     matches!(
         kind,
         ir::EffectKind::Shaper(_)
@@ -389,17 +389,15 @@ pub fn is_group_invariant_eq(
 
 /// A group's per-voice units in slot order; empty when all of it is shared.
 pub fn template(group: &kontra_plan::Group, rate: u32) -> Arc<[Unit]> {
-    // An active wet slot no voice unit can run (a reverb, a delay) ends the
-    // voice's rack: Kontakt runs a group's slots in order, so it and every
-    // slot after it run on the group's sum (group_racks.rs) rather than the
-    // later units running per voice while it is skipped.
+    // Any wet slot no voice unit can run (a reverb, a delay, a limiter) ends
+    // the voice's rack — even if initially bypassed — because a script can
+    // un-bypass it at runtime and group slots must run strictly in order.
     let cut = group
         .inserts
         .iter()
         .position(|e| {
             e.as_ref().is_some_and(|e| {
-                !e.bypass
-                    && crate::group_racks::wet(&e.kind)
+                crate::group_racks::wet(&e.kind)
                     && !is_matrix_effect(&e.kind)
                     && !supported(&e.kind)
             })

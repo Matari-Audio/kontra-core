@@ -7,11 +7,15 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
+#[cfg(feature = "compat")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(feature = "compat")]
 use kontra_engine::{ControlLook, FIRST_FONT};
-use kontra_engine::{Engine, Key, MenuItem, Page, PageGeom, Text, WidgetGeom, WidgetLook};
+use kontra_engine::{
+    Engine, Faults, Key, MenuItem, Page, PageGeom, Text, WidgetGeom, WidgetLook, ir,
+};
 use kontra_ui_model as model;
 
 use crate::ui::Library;
@@ -170,7 +174,16 @@ impl TreePatch {
     }
 }
 
-/// The interface of a part's first script with one.
+/// One built performance-view script slot held inside [`View`] for instant
+/// multi-slot switching (`make_perfview` in multiple KSP/Lua script slots).
+struct SlotView {
+    slot: usize,
+    shown: Shown,
+    frame: Option<Box<LookFrame>>,
+}
+
+/// The interface of a part's script(s), supporting multi-slot `make_perfview`
+/// switching and Kontakt 8 `load_komplete_ui` / `load_native_ui` requests.
 pub struct View {
     pub slot: u8,
     shown: Shown,
@@ -178,10 +191,19 @@ pub struct View {
     pub applied_seq: u64,
     patches: VecDeque<Arc<TreePatch>>,
     pub(crate) frame: Option<Box<LookFrame>>,
+    perf_slots: Vec<usize>,
+    active_perf_slot: usize,
+    alt_slots: Vec<SlotView>,
     #[cfg(feature = "compat")]
     library: Option<Library>,
+    preferred_container: Option<String>,
     #[cfg(feature = "compat")]
     pub(crate) waves: Waves,
+    #[cfg(feature = "compat")]
+    komplete_ui_generation: u32,
+    #[cfg(feature = "compat")]
+    native_ui_generation: u32,
+    diagnostics: Vec<ir::Diagnostic>,
     last_notes_mask: u128,
     last_cc4: Option<u8>,
 }
@@ -189,6 +211,8 @@ pub struct View {
 enum Shown {
     #[cfg(feature = "compat")]
     Ksp(Box<Live>),
+    #[cfg(feature = "compat")]
+    KompleteUi(Box<crate::komplete_ui::KompleteUiSession>),
     Lua(Box<model::Interface>),
     Direct(Box<model::Interface>),
 }
@@ -275,15 +299,31 @@ fn candidates(count: usize, rank: impl Fn(usize) -> u8) -> Vec<usize> {
     order
 }
 
-fn open_library(path: &Path) -> Library {
+#[cfg(feature = "compat")]
+fn collect_control_ids(faces: &[Option<Face>]) -> (u8, Vec<(String, i32)>) {
+    let mut first_slot: Option<u8> = None;
+    let mut ids = Vec::new();
+    for (slot, face) in faces.iter().enumerate() {
+        let Some(face) = face.as_ref() else {
+            continue;
+        };
+        if first_slot.is_none() {
+            first_slot = u8::try_from(slot).ok();
+        }
+        ids.extend(crate::komplete_ui::face_control_ids(face));
+    }
+    (first_slot.unwrap_or(0), ids)
+}
+
+fn open_library(path: &Path, preferred: Option<&str>) -> Library {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
         && let Some(preset) = crate::instrument::preset(path, &[])
     {
-        return Library::open(&preset.base);
+        return Library::open_preferring(&preset.base, preferred);
     }
-    Library::open(path)
+    Library::open_preferring(path, preferred)
 }
 
 impl View {
@@ -296,17 +336,187 @@ impl View {
         engine: &Engine,
         path: Option<&Path>,
     ) -> Option<Self> {
-        let library = path.map(|p| RefCell::new(open_library(p)));
+        let (mut view, diags) = Self::of_with_diagnostics(faces, pages, engine, path);
+        if let Some(v) = view.as_mut() {
+            v.diagnostics.extend(diags);
+        }
+        view
+    }
+
+    /// Like [`View::of`], also returning honest [`ir::Diagnostic`] records when
+    /// `load_komplete_ui` or `load_native_ui` requests fail (even if no fallback
+    /// view was built).
+    #[cfg(feature = "compat")]
+    #[must_use]
+    pub fn of_with_diagnostics(
+        faces: &[Option<Face>],
+        pages: &[Option<kontra_lua::Ui>],
+        engine: &Engine,
+        path: Option<&Path>,
+    ) -> (Option<Self>, Vec<ir::Diagnostic>) {
+        Self::of_with_diagnostics_preferring(faces, pages, engine, path, None)
+    }
+
+    /// Like [`View::of_with_diagnostics`], preferring `preferred_container`
+    /// when opening the instrument's `.nkr` resource library.
+    #[cfg(feature = "compat")]
+    #[must_use]
+    pub fn of_with_diagnostics_preferring(
+        faces: &[Option<Face>],
+        pages: &[Option<kontra_lua::Ui>],
+        engine: &Engine,
+        path: Option<&Path>,
+        preferred_container: Option<&str>,
+    ) -> (Option<Self>, Vec<ir::Diagnostic>) {
+        let mut diagnostics = Vec::new();
+        let library = path.map(|p| RefCell::new(open_library(p, preferred_container)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
         let count = faces.len().max(pages.len());
-        if let Some(mut view) = candidates(count, |slot| rank(faces, pages, engine, slot))
-            .into_iter()
-            .find_map(|slot| Self::at_slot(slot, faces, pages, engine, &meta))
-        {
-            view.library = library.map(RefCell::into_inner);
-            return Some(view);
+        let order = candidates(count, |slot| rank(faces, pages, engine, slot));
+
+        let mut built_perf: Vec<SlotView> = Vec::new();
+        let mut built_fallback: Option<SlotView> = None;
+        for slot in order {
+            let is_perf = performs(faces, pages, engine, slot);
+            if !is_perf && (!built_perf.is_empty() || built_fallback.is_some()) {
+                continue;
+            }
+            if let Some(sv) = Self::slot_view(slot, faces, pages, engine, &meta) {
+                if is_perf {
+                    built_perf.push(sv);
+                } else if built_fallback.is_none() {
+                    built_fallback = Some(sv);
+                }
+            }
         }
-        Self::direct_for_format(path?, &meta)
+
+        let mut view = if !built_perf.is_empty() {
+            let perf_slots: Vec<usize> = built_perf.iter().map(|s| s.slot).collect();
+            let first = built_perf.remove(0);
+            let active_perf_slot = first.slot;
+            let mut v = Self::build(
+                u8::try_from(first.slot).unwrap_or(0),
+                first.shown,
+                first.frame,
+            );
+            v.perf_slots = perf_slots;
+            v.active_perf_slot = active_perf_slot;
+            v.alt_slots = built_perf;
+            v.library = library.map(RefCell::into_inner);
+            Some(v)
+        } else if let Some(sv) = built_fallback {
+            let mut v = Self::build(u8::try_from(sv.slot).unwrap_or(0), sv.shown, sv.frame);
+            v.active_perf_slot = sv.slot;
+            v.library = library.map(RefCell::into_inner);
+            Some(v)
+        } else {
+            path.and_then(|p| Self::direct_for_format(p, &meta))
+        };
+
+        // Wire Kontakt 8 `load_komplete_ui(...)` and `load_native_ui(...)` requests.
+        let has_preloaded_native = faces.iter().flatten().any(Face::has_native)
+            && view.as_ref().is_some_and(|v| v.tree().native_ui.is_some());
+        let wants_komplete = engine.komplete_ui_request().is_some();
+        let wants_native = engine.native_ui_request().is_some() && !has_preloaded_native;
+        if wants_komplete || wants_native {
+            let (resources, search_dir_bufs) =
+                crate::komplete_ui::collect_ui_resources_preferring(path, preferred_container);
+            let search_dirs: Vec<&Path> = search_dir_bufs.iter().map(PathBuf::as_path).collect();
+            let (script_slot, control_ids) = collect_control_ids(faces);
+            let script_count = engine.plan().scripts.len();
+
+            if let Some(req) = engine.komplete_ui_request() {
+                match crate::komplete_ui::load_komplete_ui_request(
+                    engine,
+                    script_slot,
+                    &control_ids,
+                    &resources,
+                    &search_dirs,
+                ) {
+                    Ok(session) => {
+                        let frame = LookFrame::for_komplete_ui(script_slot, script_count);
+                        if let Some(v) = view.as_mut() {
+                            v.shown = Shown::KompleteUi(Box::new(session));
+                            v.slot = script_slot;
+                            if v.frame.is_none() {
+                                v.frame = Some(frame);
+                            }
+                            v.komplete_ui_generation = engine.komplete_ui_generation();
+                        } else {
+                            let mut v = Self::build(
+                                script_slot,
+                                Shown::KompleteUi(Box::new(session)),
+                                Some(frame),
+                            );
+                            v.komplete_ui_generation = engine.komplete_ui_generation();
+                            view = Some(v);
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "komplete_ui".into(),
+                            detail: format!("{req}: {e}"),
+                        });
+                        if let Some(v) = view.as_mut() {
+                            v.komplete_ui_generation = engine.komplete_ui_generation();
+                        }
+                    }
+                }
+            }
+
+            if wants_native && let Some(req) = engine.native_ui_request() {
+                let already_komplete = view
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.shown, Shown::KompleteUi(_)));
+                match crate::komplete_ui::load_native_ui_request(engine, &resources, &search_dirs)
+                    .and_then(|manifest| {
+                        crate::komplete_ui::build_native_ui_manifest(
+                            &manifest,
+                            script_slot,
+                            &control_ids,
+                        )
+                    }) {
+                    Ok(session) => {
+                        if !already_komplete {
+                            let frame = LookFrame::for_komplete_ui(script_slot, script_count);
+                            if let Some(v) = view.as_mut() {
+                                v.shown = Shown::KompleteUi(Box::new(session));
+                                v.slot = script_slot;
+                                if v.frame.is_none() {
+                                    v.frame = Some(frame);
+                                }
+                                v.native_ui_generation = engine.native_ui_generation();
+                            } else {
+                                let mut v = Self::build(
+                                    script_slot,
+                                    Shown::KompleteUi(Box::new(session)),
+                                    Some(frame),
+                                );
+                                v.native_ui_generation = engine.native_ui_generation();
+                                view = Some(v);
+                            }
+                        } else if let Some(v) = view.as_mut() {
+                            v.native_ui_generation = engine.native_ui_generation();
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "native_ui".into(),
+                            detail: format!("{req}: {e}"),
+                        });
+                        if let Some(v) = view.as_mut() {
+                            v.native_ui_generation = engine.native_ui_generation();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(v) = view.as_mut() {
+            v.preferred_container = preferred_container.map(str::to_owned);
+        }
+        (view, diagnostics)
     }
 
     /// The script's page the editor shows, read from `engine` as its init left it.
@@ -317,15 +527,56 @@ impl View {
         engine: &Engine,
         path: Option<&Path>,
     ) -> Option<Self> {
-        let library = path.map(|p| RefCell::new(open_library(p)));
+        Self::of_with_diagnostics(pages, engine, path).0
+    }
+
+    /// Like [`View::of`], returning `(Option<View>, Vec<ir::Diagnostic>)`.
+    #[cfg(not(feature = "compat"))]
+    #[must_use]
+    pub fn of_with_diagnostics(
+        pages: &[Option<kontra_lua::Ui>],
+        engine: &Engine,
+        path: Option<&Path>,
+    ) -> (Option<Self>, Vec<ir::Diagnostic>) {
+        let library = path.map(|p| RefCell::new(open_library(p, None)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
-        if let Some(view) = candidates(pages.len(), |slot| rank(pages, engine, slot))
-            .into_iter()
-            .find_map(|slot| Self::at_slot(slot, pages, engine, &meta))
-        {
-            return Some(view);
+        let order = candidates(pages.len(), |slot| rank(pages, engine, slot));
+        let mut built_perf: Vec<SlotView> = Vec::new();
+        let mut built_fallback: Option<SlotView> = None;
+        for slot in order {
+            let is_perf = performs(pages, engine, slot);
+            if !is_perf && (!built_perf.is_empty() || built_fallback.is_some()) {
+                continue;
+            }
+            if let Some(sv) = Self::slot_view(slot, pages, engine, &meta) {
+                if is_perf {
+                    built_perf.push(sv);
+                } else if built_fallback.is_none() {
+                    built_fallback = Some(sv);
+                }
+            }
         }
-        Self::direct_for_format(path?, &meta)
+        let view = if !built_perf.is_empty() {
+            let perf_slots: Vec<usize> = built_perf.iter().map(|s| s.slot).collect();
+            let first = built_perf.remove(0);
+            let active_perf_slot = first.slot;
+            let mut v = Self::build(
+                u8::try_from(first.slot).unwrap_or(0),
+                first.shown,
+                first.frame,
+            );
+            v.perf_slots = perf_slots;
+            v.active_perf_slot = active_perf_slot;
+            v.alt_slots = built_perf;
+            Some(v)
+        } else if let Some(sv) = built_fallback {
+            let mut v = Self::build(u8::try_from(sv.slot).unwrap_or(0), sv.shown, sv.frame);
+            v.active_perf_slot = sv.slot;
+            Some(v)
+        } else {
+            path.and_then(|p| Self::direct_for_format(p, &meta))
+        };
+        (view, Vec::new())
     }
 
     /// Builds a direct format-owned [`View`] for formats without KSP/Lua scripts
@@ -381,23 +632,95 @@ impl View {
         if let Shown::Ksp(live) = &mut self.shown {
             waves.fill(&mut live.tree);
         }
+        for alt in &mut self.alt_slots {
+            if let Shown::Ksp(live) = &mut alt.shown {
+                waves.fill(&mut live.tree);
+            }
+        }
         self.waves = waves;
         self
     }
 
-    fn at_slot(
+    /// All performing (`make_perfview`) script slot indices available on this view,
+    /// in priority order (non-player slots first, then player slots).
+    #[must_use]
+    pub fn perf_slots(&self) -> &[usize] {
+        &self.perf_slots
+    }
+
+    /// The currently active performance-view script slot index.
+    #[must_use]
+    pub fn active_perf_slot(&self) -> usize {
+        self.active_perf_slot
+    }
+
+    /// Switches the displayed face to another built performance-view script `slot`.
+    ///
+    /// Returns `true` if `slot` is a valid performing slot on this view (including
+    /// when already active), or `false` if `slot` has no performance view.
+    pub fn set_perf_slot(&mut self, slot: usize) -> bool {
+        if slot == self.active_perf_slot && self.perf_slots.contains(&slot) {
+            return true;
+        }
+        let Some(pos) = self.alt_slots.iter().position(|s| s.slot == slot) else {
+            return false;
+        };
+        let mut next = self.alt_slots.swap_remove(pos);
+        std::mem::swap(&mut self.shown, &mut next.shown);
+        std::mem::swap(&mut self.frame, &mut next.frame);
+        let prev_slot = self.active_perf_slot;
+        self.active_perf_slot = slot;
+        self.slot = u8::try_from(slot).unwrap_or(0);
+        next.slot = prev_slot;
+        self.alt_slots.push(next);
+
+        let from = self.revision;
+        self.revision += 1;
+        let full = Arc::new(self.tree().clone());
+        self.push_patch(TreePatch {
+            from_revision: from,
+            to_revision: self.revision,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::ReplaceAll(full),
+        });
+        true
+    }
+
+    /// Diagnostics emitted while loading or refreshing this view (e.g., failed
+    /// `load_komplete_ui` / `load_native_ui` requests).
+    #[must_use]
+    pub fn diagnostics(&self) -> &[ir::Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// Drains any accumulated view diagnostics for merging into part diagnostics.
+    pub fn take_diagnostics(&mut self) -> Vec<ir::Diagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
+
+    fn slot_view(
         slot: usize,
         #[cfg(feature = "compat")] faces: &[Option<Face>],
         pages: &[Option<kontra_lua::Ui>],
         engine: &Engine,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
-    ) -> Option<Self> {
+    ) -> Option<SlotView> {
         let at = u8::try_from(slot).ok()?;
+        let script_count = engine.plan().scripts.len();
         #[cfg(feature = "compat")]
         if let Some(Some(face)) = faces.get(slot) {
             let live = Live::new(face, at, engine, meta).ok()?;
-            let frame = LookFrame::new(at, &live, face, engine);
-            return Some(Self::build(at, Shown::Ksp(Box::new(live)), Some(frame)));
+            let mut frame = LookFrame::new(at, &live, face, engine);
+            frame.script_faults = vec![None; script_count].into_boxed_slice();
+            return Some(SlotView {
+                slot,
+                shown: Shown::Ksp(Box::new(live)),
+                frame: Some(frame),
+            });
         }
         let now = lua_own_page(engine, at);
         let page = now.as_deref().or(pages.get(slot)?.as_ref())?;
@@ -415,8 +738,13 @@ impl View {
             crate::ui::lua::apply(&mut tree, w, look, words.then(|| text.as_str()));
         }
         tree.keybed = crate::ui::lua::keybed(engine.keys());
-        let frame = LookFrame::lua(at, &tree);
-        Some(Self::build(at, Shown::Lua(Box::new(tree)), Some(frame)))
+        let mut frame = LookFrame::lua(at, &tree);
+        frame.script_faults = vec![None; script_count].into_boxed_slice();
+        Some(SlotView {
+            slot,
+            shown: Shown::Lua(Box::new(tree)),
+            frame: Some(frame),
+        })
     }
 
     #[must_use]
@@ -432,10 +760,19 @@ impl View {
             applied_seq: 0,
             patches: VecDeque::new(),
             frame,
+            perf_slots: Vec::new(),
+            active_perf_slot: usize::from(slot),
+            alt_slots: Vec::new(),
             #[cfg(feature = "compat")]
             library: None,
+            preferred_container: None,
             #[cfg(feature = "compat")]
             waves: Waves::default(),
+            #[cfg(feature = "compat")]
+            komplete_ui_generation: 0,
+            #[cfg(feature = "compat")]
+            native_ui_generation: 0,
+            diagnostics: Vec::new(),
             last_notes_mask: 0,
             last_cc4: None,
         }
@@ -487,6 +824,8 @@ impl View {
         match &self.shown {
             #[cfg(feature = "compat")]
             Shown::Ksp(live) => &live.tree,
+            #[cfg(feature = "compat")]
+            Shown::KompleteUi(session) => &session.tree,
             Shown::Lua(tree) | Shown::Direct(tree) => tree,
         }
     }
@@ -495,6 +834,8 @@ impl View {
         match &mut self.shown {
             #[cfg(feature = "compat")]
             Shown::Ksp(live) => &mut live.tree,
+            #[cfg(feature = "compat")]
+            Shown::KompleteUi(session) => &mut session.tree,
             Shown::Lua(tree) | Shown::Direct(tree) => tree,
         }
     }
@@ -508,13 +849,106 @@ impl View {
         #[cfg(feature = "compat")] path: Option<&Path>,
         mut frame: Box<LookFrame>,
     ) -> bool {
+        if frame.slot != self.slot {
+            if let Some(alt) = self
+                .alt_slots
+                .iter_mut()
+                .find(|s| u8::try_from(s.slot).ok() == Some(frame.slot))
+                && alt.frame.is_none()
+            {
+                alt.frame = Some(frame.kept());
+            }
+            return false;
+        }
         let whole = frame.state == Filled::Whole;
         if whole {
             self.applied_seq = self.applied_seq.max(frame.applied_seq);
         }
+        #[cfg(feature = "compat")]
+        {
+            let req_kui = frame.komplete_ui_generation > self.komplete_ui_generation
+                && !frame.komplete_ui_request.as_str().is_empty();
+            let req_nui = frame.native_ui_generation > self.native_ui_generation
+                && !frame.native_ui_request.as_str().is_empty();
+            if req_kui || req_nui {
+                let (resources, search_dir_bufs) =
+                    crate::komplete_ui::collect_ui_resources_preferring(
+                        path,
+                        self.preferred_container.as_deref(),
+                    );
+                let search_dirs: Vec<&Path> =
+                    search_dir_bufs.iter().map(PathBuf::as_path).collect();
+                let (script_slot, control_ids) = collect_control_ids(faces);
+                let mut replaced = false;
+                if req_kui {
+                    self.komplete_ui_generation = frame.komplete_ui_generation;
+                    let req = frame.komplete_ui_request.as_str();
+                    match crate::komplete_ui::load_komplete_ui_by_name(
+                        req,
+                        script_slot,
+                        &control_ids,
+                        &resources,
+                        &search_dirs,
+                    ) {
+                        Ok(session) => {
+                            self.shown = Shown::KompleteUi(Box::new(session));
+                            replaced = true;
+                        }
+                        Err(e) => self.diagnostics.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "komplete_ui".into(),
+                            detail: format!("{req}: {e}"),
+                        }),
+                    }
+                }
+                if req_nui {
+                    self.native_ui_generation = frame.native_ui_generation;
+                    let req = frame.native_ui_request.as_str();
+                    match crate::komplete_ui::load_native_ui_by_name(req, &resources, &search_dirs)
+                        .and_then(|manifest| {
+                            crate::komplete_ui::build_native_ui_manifest(
+                                &manifest,
+                                script_slot,
+                                &control_ids,
+                            )
+                        }) {
+                        Ok(session) => {
+                            if !replaced {
+                                self.shown = Shown::KompleteUi(Box::new(session));
+                                replaced = true;
+                            }
+                        }
+                        Err(e) => self.diagnostics.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "native_ui".into(),
+                            detail: format!("{req}: {e}"),
+                        }),
+                    }
+                }
+                if replaced {
+                    let from = self.revision;
+                    self.revision += 1;
+                    let full = Arc::new(self.tree().clone());
+                    self.push_patch(TreePatch {
+                        from_revision: from,
+                        to_revision: self.revision,
+                        page: None,
+                        paint_order: None,
+                        keys: None,
+                        assets: Vec::new(),
+                        styles: Vec::new(),
+                        widgets: WidgetPatch::ReplaceAll(full),
+                    });
+                    self.frame = Some(frame.kept());
+                    return false;
+                }
+            }
+        }
         let mut resync_needed = false;
         let patch = match &mut self.shown {
             Shown::Direct(_) => return false,
+            #[cfg(feature = "compat")]
+            Shown::KompleteUi(_) => None,
             Shown::Lua(tree) => whole.then(|| {
                 let (old_assets, old_styles, old_order_sig) = (
                     tree.assets.len(),
@@ -557,7 +991,9 @@ impl View {
                     let path = path?;
                     library
                         .borrow_mut()
-                        .get_or_insert_with(|| open_library(path))
+                        .get_or_insert_with(|| {
+                            open_library(path, self.preferred_container.as_deref())
+                        })
                         .meta(p)
                 };
                 let patch = whole.then(|| {
@@ -924,7 +1360,7 @@ impl View {
                 let path = path?;
                 library
                     .borrow_mut()
-                    .get_or_insert_with(|| open_library(path))
+                    .get_or_insert_with(|| open_library(path, self.preferred_container.as_deref()))
                     .meta(p)
             };
             let (old_len, old_assets, old_styles, old_order_len) = (
@@ -1223,6 +1659,11 @@ pub struct LookFrame {
     lua_rev: Option<u64>,
     lua_geom_rev: Option<u64>,
     lua_page_rev: Option<u64>,
+    pub(crate) komplete_ui_generation: u32,
+    pub(crate) komplete_ui_request: Text,
+    pub(crate) native_ui_generation: u32,
+    pub(crate) native_ui_request: Text,
+    pub(crate) script_faults: Box<[Option<Faults>]>,
     state: Filled,
 }
 
@@ -1265,8 +1706,29 @@ impl LookFrame {
             lua_rev: None,
             lua_geom_rev: None,
             lua_page_rev: None,
+            komplete_ui_generation: 0,
+            komplete_ui_request: Text::EMPTY,
+            native_ui_generation: 0,
+            native_ui_request: Text::EMPTY,
+            script_faults: Box::default(),
             state: Filled::No,
         }
+    }
+
+    /// Pre-allocated frame for viewless scripted parts or Komplete UI sessions
+    /// that still need runtime `load_komplete_ui` / `load_native_ui` requests
+    /// and live `script_faults()` snapshots without audio-thread allocation.
+    pub(crate) fn for_komplete_ui(slot: u8, script_count: usize) -> Box<Self> {
+        Box::new(Self {
+            script_faults: vec![None; script_count].into_boxed_slice(),
+            ..Self::empty(slot)
+        })
+    }
+
+    /// Pre-allocated frame for a part with scripts but no UI view, carrying
+    /// only live `script_faults()` back from the audio thread.
+    pub(crate) fn faults_only(script_count: usize) -> Box<Self> {
+        Self::for_komplete_ui(0, script_count)
     }
 
     /// Whether the last [`Self::fill`] completed without overflowing any buffer.
@@ -1494,6 +1956,16 @@ impl LookFrame {
         whole &= copy(&mut self.keys, engine.keys());
         self.pressed_support = engine.key_pressed_support();
         self.message = Text::from_str_cut(engine.last_message()).0;
+        self.komplete_ui_generation = engine.komplete_ui_generation();
+        self.komplete_ui_request = Text::from_str_cut(engine.komplete_ui_request().unwrap_or("")).0;
+        self.native_ui_generation = engine.native_ui_generation();
+        self.native_ui_request = Text::from_str_cut(engine.native_ui_request().unwrap_or("")).0;
+        for (i, dst) in self.script_faults.iter_mut().enumerate() {
+            *dst = u8::try_from(i)
+                .ok()
+                .and_then(|s| engine.vm(s))
+                .map(kontra_engine::Vm::faults);
+        }
         let (lua_rev, lua_geom_rev, lua_page_rev) =
             vm.map_or((0, 0, 0), kontra_engine::Vm::ui_revisions);
         let mut geom_changed = false;
@@ -1643,6 +2115,7 @@ impl LookFrame {
                 keys.extend_from_slice(&self.keys);
                 keys
             },
+            script_faults: self.script_faults.clone(),
             state: Filled::No,
             ..*self
         })

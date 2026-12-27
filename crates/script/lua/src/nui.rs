@@ -365,6 +365,24 @@ impl Page {
         self.lua.globals().get("__dirty").unwrap_or(false)
     }
 
+    /// Non-fatal warnings recorded by the `native_ui` runtime (for example,
+    /// unknown `native_ui.*` or `native_ui_util.*` fallbacks).
+    #[must_use]
+    pub fn warnings(&self) -> Vec<Diagnostic> {
+        let Ok(table) = self.lua.globals().get::<Table>("__warnings") else {
+            return Vec::new();
+        };
+        table
+            .sequence_values::<String>()
+            .flatten()
+            .map(|message| Diagnostic {
+                module: "native_ui".to_owned(),
+                line: None,
+                message,
+            })
+            .collect()
+    }
+
     /// Runs the page's callback `n` (a gesture's) with `event`; returns every
     /// parameter write emitted by `Parameter:set_value(v, index)`.
     ///
@@ -1100,6 +1118,69 @@ mod tests {
             root2.children[1].prop("text"),
             Some(&Prop::Text("bg_1.webp:1:1".into())),
             "unrelated child @EditPage must remain memoized when parent param changes"
+        );
+    }
+
+    #[test]
+    fn backtick_interpolated_strings_and_unknown_native_ui_stubs_render_without_failing() {
+        let mut page = load(
+            &[(
+                "main.nui".into(),
+                r#"local ui = require("native_ui")
+                local util = require("native_ui_util")
+                return function()
+                    local count = 3
+                    local ignored = util.future_helper(count)
+                    ui.future_side_effect(ignored)
+                    return @ui.VStack {
+                        @ui.FutureContainer {
+                            mode = ui.FutureEnum.Compact
+                            @ui.Text { text = `Slots: {count} ({count * 2})` }
+                                .future_modifier(42)
+                        }
+                    }
+                end"#
+                    .into(),
+            )],
+            "main",
+        )
+        .expect("page with backticks and unknown native_ui/native_ui_util symbols must load");
+
+        let tree = page
+            .render(&[])
+            .expect("render must not error on unknown native_ui stubs")
+            .expect("root node");
+        assert_eq!(tree.kind, "VStack");
+        assert_eq!(tree.children.len(), 1);
+        let container = &tree.children[0];
+        assert_eq!(container.kind, "FutureContainer");
+        assert_eq!(container.children.len(), 1);
+        let text = &container.children[0];
+        assert_eq!(text.kind, "Text");
+        assert_eq!(text.prop("text"), Some(&Prop::Text("Slots: 3 (6)".into())));
+        assert!(
+            text.mods.iter().any(|(name, _)| name == "future_modifier"),
+            "unknown modifier must still be recorded cleanly"
+        );
+
+        let warnings: Vec<String> = page.warnings().into_iter().map(|d| d.message).collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("native_ui_util.future_helper")),
+            "expected native_ui_util warning, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("native_ui.future_side_effect")),
+            "expected native_ui warning, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("native_ui.FutureContainer")),
+            "expected native_ui.FutureContainer warning, got {warnings:?}"
         );
     }
 }

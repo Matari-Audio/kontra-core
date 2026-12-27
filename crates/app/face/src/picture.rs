@@ -2,6 +2,7 @@
 //! `.txt` beside it that says how the image animates and stretches. A UVI
 //! script's: a path from its folder inside the program's bank.
 
+use std::borrow::Cow;
 #[cfg(feature = "compat")]
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -40,6 +41,15 @@ impl Library {
     /// The library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
+        Self::open_preferring(path, None)
+    }
+
+    /// Like [`Self::open`], preferring a named Kontakt `.nkr` container when
+    /// multiple containers exist beside the instrument.
+    #[must_use]
+    pub fn open_preferring(path: &Path, preferred_container: Option<&str>) -> Self {
+        #[cfg(not(feature = "compat"))]
+        let _ = preferred_container;
         #[cfg(feature = "compat")]
         let backing = if kontra_format_uvi::is_uvi(path) {
             LibraryBacking::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
@@ -71,7 +81,7 @@ impl Library {
                 dir: path.parent().unwrap_or(path).to_path_buf(),
             }
         } else {
-            LibraryBacking::Kontakt(Resources::open(path))
+            LibraryBacking::Kontakt(Resources::open_preferring(path, preferred_container))
         };
         #[cfg(not(feature = "compat"))]
         let backing = if path
@@ -177,7 +187,9 @@ impl Library {
         let result = if txt.is_none() && size.is_none() {
             None
         } else {
-            let mut meta = meta(&String::from_utf8_lossy(&txt.unwrap_or_default()));
+            let txt_bytes = txt.unwrap_or_default();
+            let decoded = decode_sidecar_text(&txt_bytes);
+            let mut meta = meta(&decoded);
             meta.size = size.flatten().map(|(w, h)| {
                 let frames = f64::from(meta.frames);
                 match meta.axis {
@@ -478,6 +490,39 @@ fn number(value: &str) -> u32 {
     digits.parse().unwrap_or(0)
 }
 
+/// Decodes a picture `.txt` sidecar, handling UTF-16LE (`FF FE`), UTF-16BE
+/// (`FE FF`), and UTF-8 (with optional `EF BB BF` BOM) encodings.
+fn decode_sidecar_text(bytes: &[u8]) -> Cow<'_, str> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
+        return Cow::Owned(
+            char::decode_utf16(units)
+                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes);
+        return Cow::Owned(
+            char::decode_utf16(units)
+                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
+    }
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(rest)
+}
+
 /// A picture sidecar's lines (`Number of Animations: 31`, …).
 #[must_use]
 pub fn meta(txt: &str) -> ui::ImageMeta {
@@ -724,6 +769,55 @@ mod tests {
         let cached = lib.meta("big_exif.jpg").expect("cached meta");
         assert_eq!(cached.size, m.size);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16le_and_utf16be_bom_sidecars_decode_animation_frames_and_flags() {
+        let src = "Has Alpha Channel: yes\r\nNumber of Animations: 128\r\nHorizontal Animation: no\r\nVertical Resizable: no\r\nHorizontal Resizable: no\r\nFixed Top: 2\r\n";
+
+        let mut le = vec![0xFF, 0xFE];
+        for unit in src.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let m_le = super::meta(&super::decode_sidecar_text(&le));
+        assert_eq!(m_le.frames, 128, "UTF-16LE sidecar must parse 128 frames");
+        assert_eq!(m_le.axis, super::ui::Orientation::Vertical);
+        assert!(m_le.alpha);
+        assert_eq!(m_le.margins.top, 2);
+
+        let mut be = vec![0xFE, 0xFF];
+        for unit in src.encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let m_be = super::meta(&super::decode_sidecar_text(&be));
+        assert_eq!(m_be.frames, 128, "UTF-16BE sidecar must parse 128 frames");
+        assert_eq!(m_be.axis, super::ui::Orientation::Vertical);
+        assert!(m_be.alpha);
+        assert_eq!(m_be.margins.top, 2);
+
+        // End-to-end through `Library::open_preferring` + `Library::meta`.
+        let dir = std::env::temp_dir().join(format!("kontra-picture-utf16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(32u32.to_be_bytes());
+        png.extend((32u32 * 128).to_be_bytes());
+        std::fs::write(dir.join("knob.png"), &png).unwrap();
+        std::fs::write(dir.join("knob.txt"), &le).unwrap();
+        let preset_path = dir.join("test.dspreset");
+        std::fs::write(&preset_path, b"<DecentSampler/>").unwrap();
+
+        let mut lib = super::Library::open_preferring(&preset_path, Some("preferred.nkr"));
+        let got = lib.meta("knob.png").expect("UTF-16LE sidecar meta");
+        assert_eq!(got.frames, 128);
+        assert_eq!(
+            got.size,
+            Some(super::ui::Size {
+                width: 32.,
+                height: 32.,
+            })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

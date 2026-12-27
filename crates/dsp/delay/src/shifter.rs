@@ -32,9 +32,9 @@ const HALF: f32 = f32::from_bits(0x3eff_f2e5);
 /// delay a head restarts at.
 #[derive(Clone, Copy, Debug, Default)]
 struct Side {
-    phase: f32,
+    phase: f64,
     sign: f32,
-    step: f32,
+    step: f64,
     motion: f32,
     restart: f32,
 }
@@ -65,6 +65,13 @@ impl Head {
         self.frac = a - whole;
         self.whole += whole as i64;
     }
+
+    fn advance_n(&mut self, motion: f32, frames: usize) {
+        let a = f64::from(motion) * (frames as f64) + f64::from(self.frac);
+        let whole = a.floor();
+        self.frac = (a - whole) as f32;
+        self.whole += whole as i64;
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +87,8 @@ pub struct Shifter {
     /// Each side's last output, fed back.
     last: [f32; 2],
     written: f32,
+    /// Consecutive silent frames written into `ring` (`>= ring.len()` means `ring` is all zero).
+    ring_quiet: usize,
 }
 
 impl Shifter {
@@ -89,15 +98,17 @@ impl Shifter {
         let rate = rate.max(1) as f32;
         // The longest delay, its grain's travel and the read's taps.
         let frames = (rate * 0.001 * (2.0 * SHIFTER_MAX_MS) + 64.0) as usize;
+        let ring_len = frames.next_power_of_two();
         let mut d = Self {
             s,
             rate,
-            ring: vec![[0.0; 2]; frames.next_power_of_two()].into(),
+            ring: vec![[0.0; 2]; ring_len].into(),
             at: 0,
             sides: [Side::default(); 2],
             heads: [Head::default(); 4],
             last: [0.0; 2],
             written: 0.0,
+            ring_quiet: ring_len,
         };
         d.set(s);
         for (k, head) in d.heads.iter_mut().enumerate() {
@@ -122,7 +133,7 @@ impl Shifter {
             let travel = motion.abs() * TRAVEL_MS;
             let q = (travel / ms).max(0.5);
             side.motion = motion;
-            side.step = (4.0 / self.rate) * q;
+            side.step = (4.0 / f64::from(self.rate)) * f64::from(q);
             side.restart = (ms - (travel / q).copysign(motion)) * (self.rate * 0.001);
         }
     }
@@ -141,6 +152,7 @@ impl Shifter {
 
     /// Runs `io` (wet out). Real-time.
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
+        let io_len = io.len();
         let mask = self.ring.len() - 1;
         let (feedback, cross) = (self.s.feedback, self.s.cross);
         // A head speeding up widens its kernel; the left takes the right's
@@ -157,7 +169,8 @@ impl Shifter {
                     side.phase -= 2.0;
                     side.sign = -side.sign;
                 }
-                let v = (side.phase * side.phase - 1.0) * side.sign;
+                let ph = side.phase as f32;
+                let v = (ph * ph - 1.0) * side.sign;
                 for (n, fade) in [v + HALF, HALF - v].into_iter().enumerate() {
                     let k = 2 * j + n;
                     if let (Some(slot), Some(head)) = (fades.get_mut(k), self.heads.get_mut(k)) {
@@ -197,14 +210,97 @@ impl Shifter {
             *frame = out;
         }
         self.written = written;
+        if written == 0.0 && self.last == [0.0; 2] {
+            self.ring_quiet = self.ring_quiet.saturating_add(io_len).min(self.ring.len());
+        } else {
+            self.ring_quiet = 0;
+        }
     }
 
-    /// `frames` silent frames: run as [`Self::process`] runs them, on
-    /// `silence` as scratch, so the clocks and heads move on exactly.
-    // ponytail: processes the silence; a closed-form skip if idle slots cost.
+    /// `silence.len()` silent frames: advances the clocks and heads without
+    /// running the cubic read kernel, zeroing ring slots only if needed.
     pub fn idle(&mut self, silence: &mut [[f32; 2]]) {
-        silence.fill([0.0; 2]);
-        self.process(silence);
+        let len = silence.len();
+        if len == 0 {
+            return;
+        }
+        let ring_len = self.ring.len();
+        let mask = ring_len - 1;
+        if self.ring_quiet < ring_len {
+            if len >= ring_len {
+                self.ring.fill([0.0; 2]);
+            } else {
+                let start = (self.at + 1) & mask;
+                let first = (ring_len - start).min(len);
+                if let Some(s) = self.ring.get_mut(start..start + first) {
+                    s.fill([0.0; 2]);
+                }
+                if first < len
+                    && let Some(s) = self.ring.get_mut(..len - first)
+                {
+                    s.fill([0.0; 2]);
+                }
+            }
+            self.ring_quiet = self.ring_quiet.saturating_add(len).min(ring_len);
+        }
+        self.at = (self.at + len) & mask;
+        self.last = [0.0; 2];
+        self.written = 0.0;
+
+        // Strictly greater than `sqrt(1 - 2 * HALF) ≈ 0.014142` where fade <= 0.
+        const ZERO_MARGIN: f64 = 0.015;
+        for j in 0..2 {
+            let Some(side) = self.sides.get_mut(j) else {
+                continue;
+            };
+            let step = side.step;
+            let mut rem = len;
+            while rem > 0 {
+                let h0_on = self.heads.get(2 * j).is_some_and(|h| h.on);
+                let h1_on = self.heads.get(2 * j + 1).is_some_and(|h| h.on);
+                let phase = side.phase;
+                if h0_on && h1_on && step > 0.0 {
+                    let avail = if phase > ZERO_MARGIN && phase <= 1.0 {
+                        ((1.0 - phase) / step).floor() as usize
+                    } else if phase < -ZERO_MARGIN {
+                        ((-ZERO_MARGIN - phase) / step).floor() as usize
+                    } else {
+                        0
+                    };
+                    if avail > 0 {
+                        let jump = rem.min(avail);
+                        side.phase = phase + (jump as f64) * step;
+                        for k in 2 * j..2 * j + 2 {
+                            if let Some(head) = self.heads.get_mut(k) {
+                                head.advance_n(side.motion, jump);
+                            }
+                        }
+                        rem -= jump;
+                        continue;
+                    }
+                }
+                // Step one boundary/zero-crossing/wrap frame exactly.
+                side.phase += side.step;
+                if side.phase > 1.0 {
+                    side.phase -= 2.0;
+                    side.sign = -side.sign;
+                }
+                let ph = side.phase as f32;
+                let v = (ph * ph - 1.0) * side.sign;
+                for (n, fade) in [v + HALF, HALF - v].into_iter().enumerate() {
+                    let k = 2 * j + n;
+                    if let Some(head) = self.heads.get_mut(k) {
+                        if fade <= 0.0 {
+                            head.on = false;
+                        } else if !head.on {
+                            *head = Head::at(side.restart);
+                        }
+                        head.advance(side.motion);
+                    }
+                }
+                rem -= 1;
+            }
+        }
     }
 }
 
@@ -301,5 +397,43 @@ mod tests {
             .filter(|w| (w[0][0] < 0.0) != (w[1][0] < 0.0))
             .count();
         assert!((1990..=2010).contains(&crossings), "{crossings}");
+    }
+
+    #[test]
+    fn idle_matches_process_on_silence_after_tail_settles() {
+        for speed in [[1.0, 1.0], [2.0, 0.5], [-1.5, 1.25]] {
+            let s = ShifterSettings {
+                ms: [80.0, 120.0],
+                speed,
+                feedback: 0.2,
+                cross: 0.1,
+            };
+            let (mut ran, mut idled) = (Shifter::new(s, 48_000), Shifter::new(s, 48_000));
+            let mut silent_ran = vec![[0.0; 2]; 25_000];
+            ran.process(&mut silent_ran);
+            let mut scratch = [[0.0f32; 2]; 64];
+            let mut rem = 25_000usize;
+            while rem > 0 {
+                let n = rem.min(64);
+                if let Some(chunk) = scratch.get_mut(..n) {
+                    idled.idle(chunk);
+                }
+                rem -= n;
+            }
+            let mut a = tone(440.0, 12_000);
+            let mut b = a.clone();
+            ran.process(&mut a);
+            idled.process(&mut b);
+            let worst = a
+                .iter()
+                .flatten()
+                .zip(b.iter().flatten())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst < 1e-4,
+                "Shifter::idle diverged from process(silence) for speed={speed:?}: worst={worst}"
+            );
+        }
     }
 }

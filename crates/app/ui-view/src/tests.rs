@@ -3313,3 +3313,193 @@ fn kontakt_inset_switch_bottom_and_right_border_rows_render_unclipped() {
         "11×11 toggle right border (col 10 -> x=51) must render unclipped"
     );
 }
+
+/// UI-01: In KSP (`ZOrder::Global`), a sized `ui_panel` NEVER clips its children
+/// and NEVER collapses its children behind top-level `ui_label` backgrounds —
+/// even when the panel's own rect lies completely off-page.
+#[test]
+fn global_z_order_ksp_panel_does_not_clip_or_bury_children_on_both_render_paths() {
+    let mut tree = Interface {
+        z_order: model::ZOrder::Global,
+        ..Interface::default()
+    };
+    tree.pages.push(Page {
+        name: "main".into(),
+        size: Size {
+            width: 80.,
+            height: 60.,
+        },
+        ..Page::default()
+    });
+    let solid = |w: u32, h: u32, c: [u8; 4]| png(w, h, &c.repeat((w * h) as usize));
+    let red_bg = solid(80, 60, [255, 0, 0, 255]);
+    let green_btn = solid(30, 20, [0, 255, 0, 255]);
+    let blue_btn = solid(16, 16, [0, 0, 255, 255]);
+    tree.assets.push(Asset {
+        path: "bg.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            size: Some(Size {
+                width: 80.,
+                height: 60.,
+            }),
+            ..ImageMeta::default()
+        }),
+    });
+    tree.assets.push(Asset {
+        path: "green.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            size: Some(Size {
+                width: 30.,
+                height: 20.,
+            }),
+            ..ImageMeta::default()
+        }),
+    });
+    tree.assets.push(Asset {
+        path: "blue.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            size: Some(Size {
+                width: 16.,
+                height: 16.,
+            }),
+            ..ImageMeta::default()
+        }),
+    });
+
+    // Widget 0: sized KSP ui_panel (10×10) at (10, 10), declared BEFORE the top-level label.
+    let panel = Widget::new("$panel", PageRef(0), Rect::new(10, 10, 10, 10), Kind::Panel);
+    // Widget 1: top-level ui_label background covering the whole page.
+    let mut bg = Widget::new("$bg", PageRef(0), Rect::new(0, 0, 80, 60), Kind::Label);
+    bg.images.push(ImageUse::new(AssetRef(0), Role::Background));
+    // Widget 2: child button extending well outside the 10×10 panel bounds (30×20 at local 0,0 -> page 10..40, 10..30).
+    let mut child = Widget::new(
+        "$child_btn",
+        PageRef(0),
+        Rect::new(0, 0, 30, 20),
+        Kind::Button { momentary: false },
+    );
+    child.parent = Some(model::WidgetRef(0));
+    child.images.push(ImageUse::new(AssetRef(1), Role::Strip));
+    // Widget 3: off-page sized KSP ui_panel at (-200, -200, 10, 10).
+    let off_panel = Widget::new(
+        "$off_panel",
+        PageRef(0),
+        Rect::new(-200, -200, 10, 10),
+        Kind::Panel,
+    );
+    // Widget 4: child of off-page panel whose page_rect lands on-page at (50, 30, 16, 16).
+    let mut off_child = Widget::new(
+        "$off_child_btn",
+        PageRef(0),
+        Rect::new(250, 230, 16, 16),
+        Kind::Button { momentary: false },
+    );
+    off_child.parent = Some(model::WidgetRef(3));
+    off_child
+        .images
+        .push(ImageUse::new(AssetRef(2), Role::Strip));
+
+    tree.widgets = vec![panel, bg, child, off_panel, off_child];
+    assert_eq!(tree.validate(), Ok(()));
+
+    let mut store = Pictures::new(Box::new(move |p| match p {
+        "bg.png" => Some(red_bg.clone()),
+        "green.png" => Some(green_btn.clone()),
+        "blue.png" => Some(blue_btn.clone()),
+        _ => None,
+    }));
+    let mut ui = crate::ui();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+        store.poll();
+        if store.pending() == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 1. Unindexed path (`page`).
+    let (el_unindexed, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+    let px_unindexed = paint(&mut ui, el_unindexed, 80, 60);
+    // 2. Indexed path (`page_as_flashed_exact_indexed`).
+    let index = crate::PageIndex::build(0, &tree, PageRef(0));
+    assert!(
+        index.hosts.iter().all(Option::is_none),
+        "ZOrder::Global non-viewport panels must not own child hosts"
+    );
+    assert!(
+        index.region_kinds.iter().all(|&k| k == 0),
+        "ZOrder::Global non-viewport panels must not register clip regions"
+    );
+    let (el_indexed, _) = crate::page_as_flashed_exact_indexed(
+        &mut ui,
+        0,
+        &tree,
+        &index,
+        1,
+        &mut store,
+        (1.0, &[]),
+        Presentation::default(),
+        None,
+    );
+    let px_indexed = paint(&mut ui, el_indexed, 80, 60);
+
+    for (label, pixels) in [("unindexed", px_unindexed), ("indexed", px_indexed)] {
+        let at = |x: usize, y: usize| pixels[y * 80 + x];
+        // Inside panel bounds: child renders ABOVE top-level label background.
+        assert_eq!(
+            at(14, 14),
+            [0, 255, 0, 255],
+            "{label}: panel child must paint above top-level ui_label background"
+        );
+        // Outside 10×10 panel bounds (x=35, y=25 is inside child's 10..40 × 10..30): NOT clipped!
+        assert_eq!(
+            at(35, 25),
+            [0, 255, 0, 255],
+            "{label}: child extending outside KSP ui_panel bounds must not be clipped"
+        );
+        // Child of off-page panel landing at (50..66, 30..46): still rendered!
+        assert_eq!(
+            at(58, 38),
+            [0, 0, 255, 255],
+            "{label}: on-page child of off-page KSP ui_panel must render"
+        );
+        // Background outside children remains visible.
+        assert_eq!(
+            at(2, 2),
+            [255, 0, 0, 255],
+            "{label}: background remains intact"
+        );
+    }
+}
+
+/// UI-08: Pictured `ui_menu` renders 6-state Kontakt hover/pressed/state frames
+/// when `StripMode::SixStateKontakt` (or default `StripMode::Value`) is set,
+/// and honors explicit `StripMode::Fixed` / `PICTURE_STATE`.
+#[test]
+fn pictured_menu_uses_six_state_and_fixed_frames() {
+    let mut w = Widget::new(
+        "$menu",
+        PageRef(0),
+        Rect::new(0, 0, 40, 20),
+        Kind::Menu { items: vec![] },
+    );
+    w.value = Some(model::Value::Integer(0));
+    let mut img = ImageUse::new(AssetRef(0), Role::Strip);
+    img.strip_mode = model::StripMode::SixStateKontakt;
+
+    assert_eq!(crate::plan::frame(&w, &img, 6, false, false), 0);
+    assert_eq!(crate::plan::frame(&w, &img, 6, true, false), 2);
+    assert_eq!(crate::plan::frame(&w, &img, 6, false, true), 4);
+    w.value = Some(model::Value::Integer(1));
+    assert_eq!(crate::plan::frame(&w, &img, 6, false, false), 1);
+    assert_eq!(crate::plan::frame(&w, &img, 6, true, false), 3);
+    assert_eq!(crate::plan::frame(&w, &img, 6, false, true), 5);
+
+    // Explicit PICTURE_STATE pins the frame.
+    img.frame = Some(4);
+    img.strip_mode = model::StripMode::Fixed(4);
+    assert_eq!(crate::plan::frame(&w, &img, 6, true, true), 4);
+}

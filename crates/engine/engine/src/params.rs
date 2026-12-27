@@ -41,6 +41,11 @@ impl Engine {
         }
     }
 
+    /// Group `group`, if the instrument has it (read-only).
+    pub(crate) fn group_ref(&self, group: i32) -> Option<&Group> {
+        self.groups.get(usize::try_from(group).ok()?)
+    }
+
     /// Group `group`, if the instrument has it.
     pub(crate) fn group_mut(&mut self, group: i32) -> Option<&mut Group> {
         self.groups.get_mut(usize::try_from(group).ok()?)
@@ -48,7 +53,7 @@ impl Engine {
 
     /// Whether `par` at this address names nothing here: a group, bus,
     /// slot, LFO, route or modulator the instrument lacks.
-    pub(crate) fn absent(&mut self, par: i32, group: i32, slot: i32, generic: i32) -> bool {
+    pub(crate) fn absent(&self, par: i32, group: i32, slot: i32, generic: i32) -> bool {
         use Holder as H;
         let owner = self.script().and_then(|s| s.module_pars.owner(par));
         if let Some(owner) = owner
@@ -67,19 +72,74 @@ impl Engine {
         }
         match found.map(|(p, s)| (p, s.holder(p))) {
             Some(_) if usize::try_from(group).is_ok_and(|g| g >= self.groups.len()) => true,
-            Some((_, H::Slot)) => !matches!(self.slot_mut(group, slot, generic), Some(Some(_))),
-            Some((_, H::SlotKind)) => self.slot_mut(group, slot, generic).is_none(),
+            Some((_, H::Slot)) => !matches!(self.slot_ref(group, slot, generic), Some(Some(_))),
+            Some((_, H::SlotKind)) => self.slot_ref(group, slot, generic).is_none(),
             Some((_, h @ (H::Lfo | H::Route | H::Mod))) => self
-                .group_mut(group)
+                .group_ref(group)
                 .is_none_or(|g| g.lacks(h, slot, generic)),
             Some((_, H::Level)) => {
-                group < 0 && generic >= BUS_OFFSET && self.bus_mut(group, generic).is_none()
+                group < 0 && generic >= BUS_OFFSET && self.bus_ref(group, generic).is_none()
             }
             Some((p, H::Group)) => {
                 group < 0 && !matches!(p, EnginePar::Knob(_) | EnginePar::MidiChannel)
             }
             None => false,
         }
+    }
+
+    /// Read-only lookup of a group's insert slot, instrument rack, or bus rack.
+    /// Never calls [`Self::group_written`].
+    pub(crate) fn raw_slot_at_ref(&self, at: ir::RackAt, slot: i32) -> Option<&Option<ir::Effect>> {
+        let idx = usize::try_from(slot).ok()?;
+        let rack = match at {
+            ir::RackAt::Group(g) => &self.groups.get(g as usize)?.inserts[..],
+            ir::RackAt::Inserts => &self.rack.slots[..],
+            ir::RackAt::Sends => return self.sends.get(idx)?.slots.first(),
+            ir::RackAt::Main => &self.main.slots[..],
+            ir::RackAt::MainBus => &self.buses.first()?.rack.slots[..],
+            ir::RackAt::Bus(b) => &self.buses.get(usize::from(b).checked_add(1)?)?.rack.slots[..],
+        };
+        rack.get(idx)
+    }
+
+    pub(crate) fn slot_at_ref(&self, at: ir::RackAt, slot: i32) -> Option<&Option<ir::Effect>> {
+        let epoch = self.recall_epoch;
+        if let Some(pos) = self
+            .staged_fx
+            .iter()
+            .position(|s| s.at == at && i32::from(s.slot) == slot && s.epoch == epoch)
+        {
+            return self.staged_fx.get(pos).map(|s| &s.effect);
+        }
+        self.raw_slot_at_ref(at, slot)
+    }
+
+    /// Read-only slot lookup through [`RackScheme::DEFAULT`]; never marks `group_moved`.
+    pub(crate) fn slot_ref(
+        &self,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<&Option<ir::Effect>> {
+        let at = RackScheme::DEFAULT.rack_at(group, generic)?;
+        self.slot_at_ref(at, slot)
+    }
+
+    /// Read-only effect lookup; never marks `group_moved`.
+    pub(crate) fn effect_ref(&self, group: i32, slot: i32, generic: i32) -> Option<&ir::Effect> {
+        self.slot_ref(group, slot, generic)?.as_ref()
+    }
+
+    /// Mutable effect borrow for read-only IR accessors (`EffectParam::value` /
+    /// `slot_field_mut`) that do not modify the slot and must NOT mark `group_moved`.
+    pub(crate) fn effect_mut_untracked(
+        &mut self,
+        group: i32,
+        slot: i32,
+        generic: i32,
+    ) -> Option<&mut ir::Effect> {
+        let at = RackScheme::DEFAULT.rack_at(group, generic)?;
+        self.slot_at_mut(at, slot)?.as_mut()
     }
 
     /// A group's insert slot, the instrument's insert/send/main rack, or a bus rack.
@@ -256,6 +316,14 @@ impl Engine {
         }
     }
 
+    fn level_ref(&self, group: i32, generic: i32) -> Option<&Level> {
+        match usize::try_from(group) {
+            Ok(g) => self.groups.get(g).map(|g| &g.level),
+            Err(_) if generic == -1 => Some(&self.instrument),
+            Err(_) => None,
+        }
+    }
+
     fn level_mut(&mut self, group: i32, generic: i32) -> Option<&mut Level> {
         match usize::try_from(group) {
             Ok(g) => self.groups.get_mut(g).map(|g| &mut g.level),
@@ -303,14 +371,14 @@ impl Engine {
     }
 
     fn get_reverb_with(
-        &mut self,
+        &self,
         script: &crate::ScriptPlan,
         which: ir::ReverbPar,
         group: i32,
         slot: i32,
         generic: i32,
     ) -> Option<i32> {
-        let ir::EffectKind::Reverb(reverb) = &self.effect_mut(group, slot, generic)?.kind else {
+        let ir::EffectKind::Reverb(reverb) = &self.effect_ref(group, slot, generic)?.kind else {
             return None;
         };
         let physical = f64::from(reverb.control(which));
@@ -353,6 +421,14 @@ impl Engine {
         which.set(level, raw);
         self.refresh_all(None);
         true
+    }
+
+    fn bus_ref(&self, group: i32, generic: i32) -> Option<&crate::BusState> {
+        if group >= 0 || generic < BUS_OFFSET {
+            return None;
+        }
+        self.buses
+            .get(usize::try_from(generic - (BUS_OFFSET - 1)).ok()?)
     }
 
     fn bus_mut(&mut self, group: i32, generic: i32) -> Option<&mut crate::BusState> {
@@ -413,12 +489,12 @@ impl Engine {
                 if let Some(v) = self.get_special_par(key, group, slot, generic) {
                     return Some(v);
                 }
-                let held = &self.group_mut(group)?.held;
+                let held = &self.group_ref(group)?.held;
                 return Some(group_held(held, key, slot).map_or(0, |h| h.2));
             }
             EnginePar::Source(sp) => {
                 return Some(kontra_behaviour::source_mode::source_par_get(
-                    &self.group_mut(group)?.held,
+                    &self.group_ref(group)?.held,
                     sp,
                 ));
             }
@@ -454,7 +530,7 @@ impl Engine {
                 );
             }
             EnginePar::PostFxSlot => {
-                let g = self.group_mut(group)?;
+                let g = self.group_ref(group)?;
                 let key = kontra_behaviour::source_mode::KEY_POST_FX_SLOT;
                 return Some(group_held(&g.held, key, slot).map_or_else(
                     || {
@@ -512,14 +588,14 @@ impl Engine {
             _ => {}
         }
         if let Some(which) = effect_par(par) {
-            let e = self.effect_mut(group, slot, generic)?;
+            let e = self.effect_ref(group, slot, generic)?;
             return Some(which.get(e)?.round().clamp(0.0, 1e6) as i32);
         }
         if let Some(which) = level_par(par) {
-            let level = match self.bus_mut(group, generic) {
+            let level = match self.bus_ref(group, generic) {
                 Some(_) if matches!(which, LevelPar::Tune) => return None,
                 Some(b) => Level::panned(b.gain, b.pan),
-                None => *self.level_mut(group, generic)?,
+                None => *self.level_ref(group, generic)?,
             };
             return Some(which.get(&level).round().clamp(0.0, 1e6) as i32);
         }
@@ -1388,7 +1464,7 @@ impl Engine {
             let s = u8::try_from(slot).unwrap_or(self.running.slot);
             return Some(self.script_channel(s).map_or(-1, i32::from));
         }
-        if let Some(e) = self.effect_mut(group, slot, generic)
+        if let Some(e) = self.effect_ref(group, slot, generic)
             && let Some(v) = ep::get_effect_special(e, key)
         {
             return Some(v);
@@ -1579,5 +1655,48 @@ mod tests {
                 count: 4.0
             }
         );
+    }
+
+    #[test]
+    fn read_only_par_queries_do_not_dirty_group_moved() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use crate::{Engine, Plan};
+
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT)?;
+        let mut plan = Plan::new(Vec::new(), 16);
+        let mut g = crate::plan::Group::standard();
+        g.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Eq([ir::Bell::FLAT; 4]),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        plan.groups = vec![g];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+        assert!(!engine.groups_moved);
+        assert!(engine.group_moved.iter().all(|&m| !m));
+
+        // Read-only slot/effect/par queries must NEVER mark group_moved.
+        assert!(engine.slot_ref(0, 0, -1).is_some());
+        assert!(engine.effect_ref(0, 0, -1).is_some());
+        assert!(engine.effect_mut_untracked(0, 0, -1).is_some());
+        for par in [
+            crate::EnginePar::EffectBypass,
+            crate::EnginePar::SlotKind,
+            crate::EnginePar::EffectSubtype,
+        ] {
+            let _ = engine.get_resolved_engine_par_with(None, par, 0, 0, -1);
+        }
+        assert!(
+            !engine.groups_moved && engine.group_moved.iter().all(|&m| !m),
+            "read-only par queries must not dirty group_moved/groups_moved"
+        );
+
+        // An actual write via effect_mut MUST mark group 0 dirty.
+        assert!(engine.effect_mut(0, 0, -1).is_some());
+        assert!(engine.groups_moved);
+        assert_eq!(engine.group_moved.first().copied(), Some(true));
+        Ok(())
     }
 }

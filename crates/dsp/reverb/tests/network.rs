@@ -372,6 +372,36 @@ fn the_reference_render_is_unchanged() {
     );
 }
 
+#[test]
+fn idle_at_96khz_matches_process_on_silence_with_fast_pair_skip() {
+    let rate = 96_000u32;
+    let s = Settings {
+        seconds: 0.25,
+        modulation_ms: 2.5,
+        modulation_hz: 0.9,
+        ..settings(1.0)
+    };
+    let (mut ran, mut idled) = (Network::new(law(), s, rate), Network::new(law(), s, rate));
+    let mut scratch = [[0.0f32; 2]; 64];
+    for _ in 0..500 {
+        let mut z = [[0.0f32; 2]; 64];
+        ran.process(&mut z);
+        idled.idle(&mut scratch);
+    }
+    let mut a = vec![[0.0; 2]; 24_000];
+    a[0] = [1.0, 1.0];
+    let mut b = a.clone();
+    a.chunks_mut(64).for_each(|c| ran.process(c));
+    b.chunks_mut(64).for_each(|c| idled.process(c));
+    let worst = a
+        .iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "96 kHz Network::idle diverged: worst={worst}");
+}
+
 /// Nanoseconds per frame of the reference render (release, `--ignored`).
 #[test]
 #[ignore = "timing"]
