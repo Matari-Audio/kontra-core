@@ -1,0 +1,9 @@
+/target
+/artifacts
+/license-bundle/
+
+# Python migration-tool cache.
+/tools/__pycache__/
+
+/.github/scripts/__pycache__/
+__pycache__/

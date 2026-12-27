@@ -1,0 +1,4 @@
+# Standalone Matari Audio KONTRA Core Cargo configuration.
+#
+# Do NOT enable `[resolver] feature-unification = "workspace"` here so individual
+# packages retain explicit feature sets.

@@ -1,0 +1,47 @@
+[package]
+name = "kontra-host"
+version = "0.0.0"
+edition.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kontra-engine = { path = "../../engine/engine" }
+kontra-prepare = { path = "../../engine/prepare" }
+kontra-format = { path = "../../format/common" }
+kontra-format-decentsampler = { path = "../../format/decentsampler" }
+kontra-format-hydrogen = { path = "../../format/hydrogen" }
+kontra-format-native = { path = "../../format/native" }
+kontra-format-sf2 = { path = "../../format/sf2" }
+kontra-format-sfz = { path = "../../format/sfz" }
+kontra-face = { path = "../face", default-features = false }
+kontra-library = { path = "../library", default-features = false }
+kontra-lua = { path = "../../script/lua" }
+kontra-protocol = { path = "../../model/protocol" }
+kontra-stream = { path = "../../engine/stream" }
+kontra-ui-model = { path = "../../model/ui-model" }
+dirs = "5"
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+moose-core.workspace = true
+kontra-align = { path = "../align", optional = true }
+
+[features]
+default = []
+align = ["dep:kontra-align"]
+heap-profile = ["kontra-lua/system-allocator"]
+
+[[example]]
+name = "align"
+required-features = ["align"]
+
+[[example]]
+name = "heap"
+required-features = ["heap-profile"]
+
+[dev-dependencies]
+backtrace = "0.3"
