@@ -5,11 +5,11 @@ url = "https://github.com/Matari-Audio"
 au_manufacturer = "Mtri"
 
 [[plugin]]
-name = "KONTRA"
-bundle_id = "kontra-v3"
+name = "KONTRA Core"
+bundle_id = "kontra-core"
 crate = "kontra-plugin"
 category = "instrument"
-fourcc = "Knt3"
+fourcc = "KntC"
 vst3_subcategory = "Sampler"
 
 midi_input = true

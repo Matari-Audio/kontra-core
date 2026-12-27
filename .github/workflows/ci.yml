@@ -52,6 +52,9 @@ jobs:
       - name: Run core_mode integration tests
         run: cargo test --locked -p kontra-host --test core_mode
 
+      - name: Verify KONTRA Core plugin identity
+        run: cargo test --locked -p kontra-plugin --lib v3_has_its_own_identity
+
       - name: Clippy plugin library
         run: cargo clippy --locked -p kontra-plugin --lib -- -D warnings
 
