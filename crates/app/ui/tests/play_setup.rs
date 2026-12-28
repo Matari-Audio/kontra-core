@@ -7,7 +7,7 @@
 //!   click-to-connect, searchable `+ Add effect`, and breathable `4 px` gutters between param wells.
 
 use kontra_design::Look;
-use kontra_design::ui::Plane;
+use kontra_design::ui::{Plane, bar_fill};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorParam, EditorPillar, EditorRack,
 };
@@ -350,7 +350,7 @@ fn play_view_effect_picker_adds_effects_and_tracks_duplicate_kinds_and_slot_8_fu
 #[test]
 fn setup_view_three_stage_flow_reusable_output_strip_level_fill_and_mod_link() {
     let t = Look::GRAPHITE.kit();
-    let control_rgba = Plane::Control.color(&t).to_srgb_rgba8();
+    let fill_rgba = bar_fill(&t).to_srgb_rgba8();
     let well_rgba = Plane::Well.color(&t).to_srgb_rgba8();
     let panel_rgba = Plane::Panel.color(&t).to_srgb_rgba8();
 
@@ -411,13 +411,13 @@ fn setup_view_three_stage_flow_reusable_output_strip_level_fill_and_mod_link() {
             );
         }
 
-        // ParamKind::Level on Volume (-24 dB = 50% of -60..+12 dB) fills from LEFT edge in Control
-        // plane and leaves Well plane on the right (never bipolar from center).
+        // ParamKind::Level on Volume (-24 dB = 50% of -60..+12 dB) fills from LEFT edge in bar fill
+        // and leaves Well plane on the right (never bipolar from center).
         let left_px = pixel(&px, vol.x + 2.0, vol.y + 2.0);
         let right_px = pixel(&px, vol.x + vol.w - 2.0, vol.y + 2.0);
         assert!(
-            close(left_px, control_rgba),
-            "{size:?}: ParamKind::Level Volume must fill from left edge in Control ({control_rgba:?}), got {left_px:?}"
+            close(left_px, fill_rgba),
+            "{size:?}: ParamKind::Level Volume must fill from left edge in bar fill ({fill_rgba:?}), got {left_px:?}"
         );
         assert!(
             close(right_px, well_rgba),

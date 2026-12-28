@@ -334,7 +334,7 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
 
 #[test]
 fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
-    // Settings sheet (captures_wheel on outer overlay, settings-folder-list scrolls inside Library tab)
+    // Settings sheet (captures_wheel on outer overlay; Library tab body scrolls with zero nested folder scroller)
     let mut ui = kontra_ui::ui();
     let mut app = App {
         folders: (0..18)
@@ -349,12 +349,17 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     app.shell.open(ShellModal::Settings);
     app.shell.settings.active_tab = 1;
     settle(&mut ui, &mut app);
-    let pos = center(&ui, "settings-folder-list");
+    let pos = center(&ui, "settings.body.library");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll_y("settings-folder-list") > 0.,
-        "settings-folder-list must scroll inside Library tab: {}",
-        surface_info(&ui, "settings-folder-list")
+        ui.scroll_y("settings.body.library") > 0.,
+        "settings.body.library must scroll inside Library tab: {}",
+        surface_info(&ui, "settings.body.library")
+    );
+    assert_eq!(
+        ui.scroll_y("settings-folder-list"),
+        0.,
+        "settings-folder-list must not be a nested scroller"
     );
 
     // About changelog sheet (memoized log inside captures_wheel sheet)

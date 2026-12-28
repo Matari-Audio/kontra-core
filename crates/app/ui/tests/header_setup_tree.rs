@@ -474,13 +474,25 @@ fn settings_stand_on_the_modal_plane_and_stay_readable() {
     for (name, look) in Look::PRESETS.iter().copied() {
         let t = look.kit();
         let dialog = ui::dialog(&t);
-        let l = |c: Color| c.0.l;
-        // What the shell paints its sheet with.
-        let face = dialog.tone(Tone::Overlay);
-        let modal = l(Plane::Modal.color(&t));
         assert!(
-            (l(face) - modal).abs() < 0.005,
-            "{name}: {} is not {modal}",
+            dialog.color.audit_wcag().is_ok(),
+            "{name}: dialog palette must pass WCAG audit: {:?}",
+            dialog.color.audit_wcag()
+        );
+        let l = |c: Color| c.0.l;
+        // What the shell paints its sheet with: audited elevated `Tone::Overlay` strictly above `Raised`.
+        let face = dialog.tone(Tone::Overlay);
+        assert_eq!(
+            face,
+            t.tone(Tone::Overlay),
+            "{name}: preserves Overlay tone"
+        );
+        assert!(
+            l(face) > l(dialog.tone(Tone::Raised))
+                && l(dialog.tone(Tone::Raised)) > l(dialog.tone(Tone::Surface)),
+            "{name}: dialog elevation ladder inverted: surface={} raised={} overlay={}",
+            l(dialog.tone(Tone::Surface)),
+            l(dialog.tone(Tone::Raised)),
             l(face)
         );
         for plane in [face, dialog.tone(Tone::Surface)] {
@@ -501,18 +513,17 @@ fn settings_stand_on_the_modal_plane_and_stay_readable() {
     let r = bench.rect("settings");
     let px = bench.render(1.0);
     let dialog = ui::dialog(&app.look.kit());
-    // The foot of the sidebar rail uses the recessed Canvas plane (PR #1472).
-    let rail = pixel(&px, r.x + CONTROL * 2.0, r.y + r.h - CONTROL);
-    let canvas = dialog.tone(Tone::Canvas).to_srgb_rgba8();
+    let modal = dialog.tone(Tone::Overlay).to_srgb_rgba8();
+    // Under SettingsSpec::tabs, the entire Settings sheet stands cleanly on Plane::Modal
+    // (probe inside the sheet's outer padding, clear of the footer Diagnostics/About links).
+    let left_foot = pixel(&px, r.x + 6.0, r.y + r.h - 6.0);
     assert!(
-        rail[0].abs_diff(canvas[0]) <= 1,
-        "sidebar rail {rail:?} is not {canvas:?}"
+        left_foot[0].abs_diff(modal[0]) <= 1,
+        "settings sheet left foot {left_foot:?} is not modal {modal:?}"
     );
-    // And the welded right content pane stretches all the way down on Surface.
-    let pane = pixel(&px, r.x + r.w - CONTROL * 2.0, r.y + r.h - CONTROL);
-    let surface = dialog.tone(Tone::Surface).to_srgb_rgba8();
+    let right_foot = pixel(&px, r.x + r.w - 6.0, r.y + r.h - 6.0);
     assert!(
-        pane[0].abs_diff(surface[0]) <= 1,
-        "content pane {pane:?} is not {surface:?}"
+        right_foot[0].abs_diff(modal[0]) <= 1,
+        "settings sheet right foot {right_foot:?} is not modal {modal:?}"
     );
 }

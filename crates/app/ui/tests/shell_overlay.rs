@@ -91,3 +91,201 @@ fn surfaces_stay_inside_a_small_window() {
         );
     }
 }
+
+#[test]
+fn settings_tabs_are_lazy_aligned_and_linked() {
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    // Clicking the Matari wordmark in the header opens About directly.
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "about-brand");
+    assert_eq!(app.shell.active(), ShellModal::About);
+    app.shell.close();
+
+    // Open Settings on General tab (0): Library & MIDI tab bodies must NOT be constructed.
+    app.shell.open(ShellModal::Settings);
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("settings-folder-list").is_none(),
+        "Library tab must be lazy"
+    );
+    assert!(
+        ui.rect("add-folder").is_none(),
+        "Library tab controls must be lazy"
+    );
+    assert!(
+        ui.rect("settings-thru").is_none(),
+        "MIDI tab controls must be lazy"
+    );
+
+    // General fields share one unified label alignment spine with Interface & Privacy.
+    let spine = ui
+        .rect("settings.common.diagnostics")
+        .expect("diagnostics")
+        .x;
+    for id in [
+        "settings.common.reduced_motion",
+        "settings.common.tooltips",
+        "scale",
+        "face-scale",
+        "face-look",
+        "theme-ground",
+        "theme-accent",
+    ] {
+        let r = ui.rect(id).unwrap_or_else(|| panic!("missing {id}"));
+        assert!(
+            (r.x - spine).abs() <= 1.0,
+            "{id} starts at {}, expected unified spine {spine}",
+            r.x
+        );
+    }
+
+    // Switching to Library builds Library controls and keeps General & MIDI lazy.
+    click(&mut ui, &mut app, "settings.tab.library");
+    assert!(ui.rect("settings-folder-list").is_some());
+    assert!(ui.rect("add-folder").is_some());
+    assert!(ui.rect("settings-thru").is_none());
+    assert!(
+        ui.rect("theme-preset").is_none(),
+        "General tab Appearance controls must be lazy when Library is active"
+    );
+    assert!(
+        ui.rect("scale").is_none(),
+        "General tab Interface controls must be lazy when Library is active"
+    );
+
+    // Switching to MIDI builds MIDI controls and drops General & Library controls.
+    click(&mut ui, &mut app, "settings.tab.midi");
+    assert!(ui.rect("settings-thru").is_some());
+    assert!(ui.rect("settings-folder-list").is_none());
+    assert!(
+        ui.rect("theme-preset").is_none(),
+        "General tab controls must be lazy when MIDI is active"
+    );
+
+    // Footer links (.links()) switch straight to Diagnostics and About.
+    click(&mut ui, &mut app, "settings.open_diagnostics");
+    assert_eq!(app.shell.active(), ShellModal::Diagnostics);
+    app.shell.open(ShellModal::Settings);
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "settings.open_about");
+    assert_eq!(app.shell.active(), ShellModal::About);
+}
+
+#[test]
+fn scrolled_library_folder_menu_hoists_above_scroll_viewport_and_dismisses_cleanly() {
+    use kontra_ui::app::LibraryFolder;
+    use morf::prelude::{Button, Buttons, PointerInput, Vec2};
+
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    app.folders = (0..18)
+        .map(|i| LibraryFolder {
+            path: format!("/music/libraries/Library-{i:02}"),
+            status: "4 presets".into(),
+            ..LibraryFolder::default()
+        })
+        .collect();
+    app.shell.open(ShellModal::Settings);
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "settings.tab.library");
+    settle(&mut ui, &mut app);
+
+    let body = ui
+        .rect("settings.body.library")
+        .expect("settings.body.library");
+    let mid = Vec2::new(body.x + body.w * 0.5, body.y + body.h * 0.5);
+    for _ in 0..4 {
+        frame(
+            &mut ui,
+            &mut app,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(mid),
+                    ..Default::default()
+                },
+                wheel: Vec2::new(0.0, 80.0),
+                ..Input::default()
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    let scrolled = ui.scroll_y("settings.body.library");
+    assert!(
+        scrolled > 20.0,
+        "expected scrolled library body, got {scrolled}"
+    );
+
+    // Find a folder action button visible inside the scrolled viewport and open its menu.
+    let (idx, anchor) = (0..app.folders.len())
+        .find_map(|i| {
+            let r = ui.rect(format!("folder-actions-{i}"))?;
+            (r.y >= body.y + 8.0 && r.y + r.h <= body.y + body.h - 8.0).then_some((i, r))
+        })
+        .expect("visible folder action trigger after scrolling");
+    let menu_id = format!("folder-actions-{idx}");
+    click(&mut ui, &mut app, &menu_id);
+    settle(&mut ui, &mut app);
+    assert_eq!(app.view.menu.as_deref(), Some(menu_id.as_str()));
+
+    let popup = ui
+        .rect(format!("{menu_id}:menu"))
+        .expect("hoisted folder action menu");
+    // Popup must stay aligned near the scrolled trigger and unclipped inside the window.
+    assert!(
+        (popup.y - (anchor.y + anchor.h)).abs() < 120.0
+            || (anchor.y - (popup.y + popup.h)).abs() < 120.0,
+        "popup {popup:?} drifted far from scrolled anchor {anchor:?}"
+    );
+    assert!(popup.h > 20.0 && popup.y >= 0.0, "popup clipped: {popup:?}");
+
+    // Clicking outside the menu dismisses ONLY the menu, keeping Settings open.
+    let outside = Vec2::new(4.0, 4.0);
+    for (down, pressed, released) in [
+        (Buttons::PRIMARY, Some(Button::Primary), None),
+        (Buttons::default(), None, Some(Button::Primary)),
+    ] {
+        frame(
+            &mut ui,
+            &mut app,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(outside),
+                    down,
+                    pressed,
+                    released,
+                    ..Default::default()
+                },
+                ..Input::default()
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    assert_eq!(app.view.menu, None, "outside click must close folder menu");
+    assert_eq!(
+        app.shell.active(),
+        ShellModal::Settings,
+        "outside click on hoisted menu must not close Settings"
+    );
+}
+
+#[test]
+fn about_modal_uses_unlisted_matari_urls_without_broken_product_slugs() {
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    let mut actions = Vec::new();
+    let page = kontra_ui::app::page(&mut ui, &mut app, 0, ShellModal::About, &mut actions);
+    let morf_kit_shell::ShellPage::About(about) = page else {
+        panic!("expected ShellPage::About");
+    };
+    let debug = format!("{about:?}");
+    assert!(
+        debug.contains("https://matari-audio.com"),
+        "expected unlisted Matari home URL: {debug}"
+    );
+    assert!(
+        !debug.contains("matari-audio.com/kontra"),
+        "About must not emit broken matari-audio.com/kontra* product URLs: {debug}"
+    );
+    assert!(
+        debug.contains("GitHub") && debug.contains("github.com"),
+        "expected explicit GitHub link: {debug}"
+    );
+}

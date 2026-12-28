@@ -4,7 +4,7 @@
 //! - Edit → Script real KSP & Luau multi-span syntax highlighting (`>= 4` distinct `SyntaxPalette`
 //!   colours in rendered pixels) and row-level inline editing (click -> type -> Enter -> Esc -> Compile).
 
-use kontra_design::ui::Plane;
+use kontra_design::ui::{Plane, bar_fill};
 use kontra_design::{Look, SyntaxPalette};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorPillar, EditorScriptSlot, EditorZone, LoopMode,
@@ -74,7 +74,7 @@ fn close(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
 #[test]
 fn map_wave_splits_zone_mapping_from_sample_waveform_and_uses_unipolar_level_vol() {
     let t = Look::GRAPHITE.kit();
-    let control = Plane::Control.color(&t).to_srgb_rgba8();
+    let fill = bar_fill(&t).to_srgb_rgba8();
     let well = Plane::Well.color(&t).to_srgb_rgba8();
 
     for size in WINDOWS {
@@ -139,15 +139,15 @@ fn map_wave_splits_zone_mapping_from_sample_waveform_and_uses_unipolar_level_vol
             "{size:?}: Vol {vol_r:?} must stay in top Zone Mapping inspector above {sample_head_r:?}"
         );
 
-        // 3. Pixel proof: Vol (`ParamKind::Level`) fills cleanly from LEFT edge in `Plane::Control`!
+        // 3. Pixel proof: Vol (`ParamKind::Level`) fills cleanly from LEFT edge in audited bar fill!
         let px = bench.render(1.0);
         // Probe near bottom edge of Vol bar (clear of label/value text) at 15% and 88% width.
         let probe_y = vol_r.y + vol_r.h - 2.0;
         let left_px = pixel(&px, vol_r.x + vol_r.w * 0.15, probe_y);
         let right_px = pixel(&px, vol_r.x + vol_r.w * 0.88, probe_y);
         assert!(
-            close(left_px, control, 3),
-            "{size:?}: Vol (-12 dB) left fill at x=15% should be Control {control:?}, got {left_px:?}"
+            close(left_px, fill, 3),
+            "{size:?}: Vol (-12 dB) left fill at x=15% should be bar fill {fill:?}, got {left_px:?}"
         );
         assert!(
             close(right_px, well, 3),

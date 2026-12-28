@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use kontra_design::ui::{Plane, menu, region};
+use kontra_design::ui::{Plane, dialog, menu, region};
 use kontra_design::{Look, LookSet};
 use morf::prelude::{Color, El, Input, row};
 use morf::theme::contrast::{AA_TEXT, contrast_ratio};
@@ -237,19 +237,29 @@ fn graphite_has_eight_neutral_planes_a_steel_accent_and_an_opaque_seam() {
         assert!(close(c.to_srgb_rgba8(), [hex, hex, hex, 255]), "{plane:?}");
     }
     let c = &t.color;
+    assert!(
+        c.audit_wcag().is_ok(),
+        "final emitted Palette must pass WCAG audit: {:?}",
+        c.audit_wcag()
+    );
     assert!(grey(c.accent, 0.74) && grey(c.ink, 0.92) && grey(c.dim, 0.72));
-    assert!(grey(c.hairline, 0.34), "a seam is opaque: {:?}", c.hairline);
-    // The kit's own tones are the same planes.
+    assert!(
+        (c.hairline.0.l - 0.34).abs() < 0.005 && c.hairline.0.c < 0.001,
+        "a seam stays neutral at 0.34 lightness: {:?}",
+        c.hairline
+    );
+    // The kit's own tones follow the strictly monotonic MORF 5-plane ladder over KONTRA's planes.
     for (tone, plane) in [
-        (Tone::Canvas, Plane::Stage),
         (Tone::Well, Plane::Well),
         (Tone::Surface, Plane::Panel),
-        (Tone::Raised, Plane::Control),
+        (Tone::Raised, Plane::Popup),
     ] {
         assert_eq!(t.tone(tone), plane.color(&t), "{tone:?}");
     }
-    let popup = Plane::Popup.color(&t).0.l;
-    assert!((menu(&t).tone(Tone::Overlay).0.l - popup).abs() < 0.0005);
+    assert!(menu(&t).color.audit_wcag().is_ok());
+    assert!(dialog(&t).color.audit_wcag().is_ok());
+    assert_eq!(menu(&t).tone(Tone::Overlay), t.tone(Tone::Overlay));
+    assert_eq!(dialog(&t).tone(Tone::Overlay), t.tone(Tone::Overlay));
 }
 
 /// Every look on offer, and grounds a user may pick: black, middle grey, light and white.
@@ -267,14 +277,20 @@ fn text_reads_on_every_plane_and_the_planes_keep_their_order_on_any_ground() {
     for look in looks() {
         let t = look.kit();
         assert_eq!(t.color.dim, look.palette_for(LookSet::Kontra).secondary);
-        let light = t.color.canvas.0.l > t.color.ink.0.l;
+        let stage = Plane::Stage.color(&t);
+        let light = stage.0.l > t.color.ink.0.l;
+        assert!(
+            t.color.audit_wcag().is_ok(),
+            "{look:?}: final emitted Palette failed WCAG audit: {:?}",
+            t.color.audit_wcag()
+        );
         for plane in Plane::ALL {
             let c = plane.color(&t);
             for tone in [Tone::Ink, Tone::Dim, Tone::Danger] {
                 let ratio = contrast_ratio(t.tone(tone), c);
                 assert!(ratio >= AA_TEXT, "{look:?}: {tone:?} {ratio} on {plane:?}");
             }
-            let climbed = (c.0.l - t.color.canvas.0.l) * if light { -1.0 } else { 1.0 };
+            let climbed = (c.0.l - stage.0.l) * if light { -1.0 } else { 1.0 };
             assert!((climbed - plane.lift()).abs() < 0.001, "{look:?} {plane:?}");
         }
     }
