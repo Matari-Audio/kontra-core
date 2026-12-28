@@ -16,6 +16,7 @@ test-util = []
 kontra-engine = { path = "../../engine/engine" }
 kontra-format-decentsampler = { path = "../../format/decentsampler" }
 kontra-format-sfz = { path = "../../format/sfz" }
+kontra-library = { path = "../library", optional = true }
 kontra-lua = { path = "../../script/lua" }
 kontra-protocol = { path = "../../model/protocol" }
 kontra-stream = { path = "../../engine/stream" }

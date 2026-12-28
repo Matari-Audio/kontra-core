@@ -1309,6 +1309,7 @@ dependencies = [
  "kontra-face",
  "kontra-format-decentsampler",
  "kontra-format-sfz",
+ "kontra-library",
  "kontra-lua",
  "kontra-protocol",
  "kontra-stream",
