@@ -143,7 +143,7 @@ checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -154,7 +154,7 @@ checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -256,7 +256,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -624,7 +624,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1327,7 +1327,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-ir",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1337,7 +1337,7 @@ dependencies = [
  "kontra-format",
  "kontra-ir",
  "roxmltree",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1350,7 +1350,7 @@ dependencies = [
  "kontra-ir",
  "roxmltree",
  "sha2 0.10.9",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1363,7 +1363,7 @@ dependencies = [
  "kontra-params",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "toml",
 ]
 
@@ -1373,7 +1373,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-format",
  "kontra-ir",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1384,7 +1384,7 @@ dependencies = [
  "kontra-ir",
  "kontra-law",
  "kontra-params",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1411,7 +1411,7 @@ dependencies = [
  "moose-core",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1427,7 +1427,7 @@ name = "kontra-law"
 version = "0.0.0"
 dependencies = [
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "toml",
 ]
 
@@ -1586,7 +1586,7 @@ dependencies = [
 name = "kontra-time"
 version = "0.0.0"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "moose-morf"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "moose-core",
  "moose-install",
@@ -2115,7 +2115,7 @@ dependencies = [
 [[package]]
 name = "morf"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
  "morf-font",
@@ -2133,12 +2133,12 @@ dependencies = [
 [[package]]
 name = "morf-core"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 
 [[package]]
 name = "morf-font"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-text",
  "skrifa",
@@ -2147,7 +2147,7 @@ dependencies = [
 [[package]]
 name = "morf-geometry"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "png",
 ]
@@ -2155,7 +2155,7 @@ dependencies = [
 [[package]]
 name = "morf-gpu"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
  "morf-geometry",
@@ -2165,7 +2165,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-core"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2174,7 +2174,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-d3d11"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2186,7 +2186,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-metal"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2201,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-native"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "ash",
  "morf-core",
@@ -2214,12 +2214,12 @@ dependencies = [
 [[package]]
 name = "morf-interact"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 
 [[package]]
 name = "morf-kit"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
 ]
@@ -2227,7 +2227,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-controls"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2238,7 +2238,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-curve"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2247,7 +2247,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-data"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-entry"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2267,7 +2267,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-mod"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2276,7 +2276,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-overlay"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2285,7 +2285,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-shell"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "moose-core",
  "moose-morf",
@@ -2299,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "morf-layout"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-core",
 ]
@@ -2307,7 +2307,7 @@ dependencies = [
 [[package]]
 name = "morf-native-dialog"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -2321,7 +2321,7 @@ dependencies = [
 [[package]]
 name = "morf-os"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2344,7 +2344,7 @@ dependencies = [
 [[package]]
 name = "morf-shade"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-shade-compiler",
 ]
@@ -2352,22 +2352,22 @@ dependencies = [
 [[package]]
 name = "morf-shade-compiler"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 
 [[package]]
 name = "morf-text"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 
 [[package]]
 name = "morf-theme"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 
 [[package]]
 name = "morf-weld"
 version = "2.3.1"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ad78e420ac72e1d39acb165bc5a4f13dfcc84677"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#3722039e22c90a4c27ccd6d9bf7e4faf3e535052"
 dependencies = [
  "morf-geometry",
 ]
@@ -3038,7 +3038,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3062,7 +3062,7 @@ checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3190,7 +3190,7 @@ dependencies = [
  "log",
  "memmap2",
  "rustix",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wayland-client",
  "wayland-csd-frame",
  "wayland-cursor",
@@ -3363,9 +3363,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.11"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3380,7 +3380,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3407,11 +3407,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -3427,13 +3427,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -3559,7 +3560,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -3736,7 +3737,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "wasm-bindgen-shared",
 ]
 
@@ -4355,15 +4356,15 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure",
 ]
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
 dependencies = [
  "async-broadcast",
  "async-recursion",
@@ -4398,7 +4399,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "zbus_names",
  "zvariant",
  "zvariant_utils",
@@ -4441,7 +4442,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "synstructure",
 ]
 
@@ -4495,7 +4496,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -4581,7 +4582,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
  "zvariant_utils",
 ]
 
@@ -4594,7 +4595,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 3.0.11",
+ "syn 3.0.12",
  "winnow",
 ]
 
