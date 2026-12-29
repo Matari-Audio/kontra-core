@@ -3606,6 +3606,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
     }
     forward_editor_mut! {
         fn set_size(&mut self, w: u32, h: u32) -> bool;
+        fn set_view_size(&mut self, logical: (u32, u32), pixels: (u32, u32)) -> bool;
         fn set_scale_factor(&mut self, scale: f64);
         fn set_uses_system_scale(&mut self, yes: bool);
         fn set_floating_title(&mut self, title: &str);
