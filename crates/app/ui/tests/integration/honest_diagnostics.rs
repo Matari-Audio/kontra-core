@@ -314,28 +314,30 @@ fn unified_health_view_folds_part_and_group_profiler_readings() {
 
     let mut ui = kontra_ui::ui();
     let mut app = App::default();
-    let mut part = Part::default();
-    part.name = "Chamber Strings".into();
-    part.editor = Some(EditorSnapshot {
-        library_name: "Chamber Strings".into(),
-        active_voices: 14,
-        ram_bytes: 256 * 1024 * 1024,
-        groups: vec![EditorGroup {
-            index: 0,
-            name: "1st Violins".into(),
-            active_voices: 8,
-            zone_count: 12,
-            ram_bytes: 128 * 1024 * 1024,
-            ..EditorGroup::default()
-        }],
-        zones: vec![EditorZone {
-            index: 0,
-            group: 0,
-            sample_name: "Vln_C4.wav".into(),
-            ..EditorZone::default()
-        }],
-        ..EditorSnapshot::default()
-    });
+    let part = Part {
+        name: "Chamber Strings".into(),
+        editor: Some(EditorSnapshot {
+            library_name: "Chamber Strings".into(),
+            active_voices: 14,
+            ram_bytes: 256 * 1024 * 1024,
+            groups: vec![EditorGroup {
+                index: 0,
+                name: "1st Violins".into(),
+                active_voices: 8,
+                zone_count: 12,
+                ram_bytes: 128 * 1024 * 1024,
+                ..EditorGroup::default()
+            }],
+            zones: vec![EditorZone {
+                index: 0,
+                group: 0,
+                sample_name: "Vln_C4.wav".into(),
+                ..EditorZone::default()
+            }],
+            ..EditorSnapshot::default()
+        }),
+        ..Part::default()
+    };
     app.parts.push(part);
     app.view.tab = Tab::Report;
     settle(&mut ui, &mut app);

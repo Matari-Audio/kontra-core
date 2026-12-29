@@ -6,8 +6,8 @@
 
 use kontra_ui::Pictures;
 use kontra_ui::app::{
-    self, App, Build, Face, FilePick, Format, Library, LibraryFolder, Part, PartTab, Shelf, Tab,
-    Zone,
+    self, App, Build, Face, FilePick, Format, LeftRail, Library, LibraryFolder, Part, PartTab,
+    Shelf, Tab, Zone,
 };
 use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size as ModelSize, Widget,
@@ -197,7 +197,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         .map(|i| format!("{} {:02}", kinds[i % kinds.len()], i))
         .collect();
     let mut app = App {
-        libraries: (0..24)
+        libraries: (0..40)
             .map(|n| Library {
                 name: format!("Library {n:02}"),
                 format: Format::Kontakt,
@@ -209,8 +209,7 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         ..App::default()
     };
     settle(&mut ui, &mut app);
-    // Select library 0 first so preset-list is also mounted below.
-    click(&mut ui, &mut app, "library-0");
+    // In the single-flow browser, library-list is mounted at top level before drilling into a library.
     let tile = center(&ui, "library-0");
     wheel_at(&mut ui, &mut app, tile, Vec2::new(0., 80.), Mods::default());
     assert!(
@@ -219,7 +218,8 @@ fn browser_library_preset_recent_and_empty_lists_scroll_with_wheel() {
         surface_info(&ui, "library-list")
     );
 
-    // 2. Preset list
+    // 2. Drill into a visible library row -> preset-list replaces library-list and scrolls with wheel.
+    click(&mut ui, &mut app, "library-5");
     let preset_pos = center(&ui, "preset-list");
     wheel_at(
         &mut ui,
@@ -316,7 +316,10 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
     );
 
     // MORF2-GAP(kit): horizontal-scroll — Ui currently only tracks vertical scroll_y.
-    // Rack scrolls when wheeling over a part header (never trapped by header knobs/controls).
+    // Multi-part Compare mode makes the rack scrollable across all parts; wheeling over a part
+    // header must scroll the rack (never trapped by header knobs/controls).
+    app.view.selection.compare_parts = true;
+    settle(&mut ui, &mut app);
     let header_pos = center(&ui, "part-0-band");
     wheel_at(
         &mut ui,
@@ -327,8 +330,34 @@ fn rack_and_instrument_face_scroll_vertically_and_horizontally() {
     );
     assert!(
         ui.scroll_y("rack") > 0.,
-        "rack must scroll over part header: {}",
+        "rack must scroll over part header in Compare mode: {}",
         surface_info(&ui, "rack")
+    );
+
+    // Parts left rail scrolls vertically when many parts are loaded.
+    app.view.selection.compare_parts = false;
+    app.view.selection.left_rail = LeftRail::Parts;
+    app.parts = (0..24)
+        .map(|i| Part {
+            slot: i,
+            name: format!("Part {i:02}"),
+            open: i == 0,
+            ..Part::default()
+        })
+        .collect();
+    settle(&mut ui, &mut app);
+    let rail_pos = center(&ui, "parts-rail-list");
+    wheel_at(
+        &mut ui,
+        &mut app,
+        rail_pos,
+        Vec2::new(0., 120.),
+        Mods::default(),
+    );
+    assert!(
+        ui.scroll_y("parts-rail-list") > 0.,
+        "parts-rail-list must scroll with wheel: {}",
+        surface_info(&ui, "parts-rail-list")
     );
 }
 

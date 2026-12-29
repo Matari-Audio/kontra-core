@@ -206,6 +206,8 @@ fn the_header_pan_reads_c_l_and_r_within_one_control() {
 fn the_wheel_moves_the_header_tune_by_one_semitone() {
     let mut bench = Bench::new((1280.0, 400.0));
     let mut app = editor(EditorSnapshot::default(), EditScope::Part(0));
+    // Perform workspace shows the part header strip (Edit replaces it with the compact tool strip).
+    app.parts[0].tab = PartTab::Sound;
     app.parts[0].open = false;
     rest(&mut bench, &mut app);
     let at = centre(bench.rect("part-0-tune"));
@@ -396,7 +398,12 @@ fn the_tree_folds_by_its_heads_and_not_by_what_stands_beside_them() {
     assert_eq!(app.view.tree_folds, folds(true, false));
 
     click(&mut ui, &mut app, "ed-0-tree-groups-head");
-    assert!(!shows(&ui, "ed-0-tree-grp-0") && shows(&ui, "ed-0-tree-add-macro"));
+    assert!(
+        !shows(&ui, "ed-0-tree-grp-0")
+            && shows(&ui, "ed-0-tree-groups-head")
+            && shows(&ui, "ed-0-tree-add-grp")
+            && shows(&ui, "ed-0-tree-filter")
+    );
     // The same folds in a new window on the same view.
     let mut ui = kontra_ui::ui();
     settle(&mut ui, &mut app);
@@ -464,7 +471,7 @@ fn a_big_tree_builds_only_what_its_window_shows() {
     }
     seen.extend(rows(&ui));
     assert_eq!(seen.len(), 220, "every group comes by");
-    assert!(ui.rect("ed-0-tree-add-macro").is_some(), "down to the end");
+    assert!(ui.rect("ed-0-tree-grp-219").is_some(), "down to the end");
 }
 
 #[test]

@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use kontra_design::Look;
 use kontra_design::ui::Plane;
-use kontra_design::{CONTROL, Look};
 use kontra_protocol::edit::{
     EditScope, EditorGroup, EditorParam, EditorPillar, EditorRack, EditorSnapshot,
 };
@@ -254,47 +254,38 @@ fn console() -> App {
     app
 }
 
-/// The planes each `Edit` page shows, by its place in the strip of tabs.
-const PAGES: [(&str, &[(&str, Plane)]); 6] = [
+type PageSpec = (&'static str, bool, &'static [(&'static str, Plane)]);
+
+/// The planes each 4-tool `Edit` page shows, by its place in the strip of tabs (`Map · Sound · Mod · Script`).
+const PAGES: [PageSpec; 4] = [
     (
-        "Setup",
+        "Map",
+        true,
+        &[
+            ("ed-0-z-0-rev", Plane::Panel),
+            ("ed-0-wave-plot-0", Plane::Well),
+            ("ed-0-tree-zone-0-0", Plane::Control),
+        ],
+    ),
+    (
+        "Sound",
+        true,
         &[
             ("ed-0-sf-grp-0-s", Plane::Panel),
             ("ed-0-sf-env-curve-0", Plane::Well),
         ],
     ),
     (
-        "Map",
-        &[
-            ("ed-0-z-0-rev", Plane::Panel),
-            ("ed-0-wave-plot-0", Plane::Well),
-            ("ed-0-zone-row-0", Plane::Control),
-        ],
-    ),
-    (
-        "FX",
-        &[
-            ("ed-0-fxc-bus-add", Plane::Panel),
-            ("ed-0-fxc-rack-plot-0", Plane::Well),
-        ],
-    ),
-    (
         "Mod",
+        false,
         &[
             ("ed-0-mod-lfo-add", Plane::Panel),
             ("ed-0-mod-env-curve", Plane::Well),
         ],
     ),
     (
-        "Macros",
-        &[
-            ("ed-0-macro-live-0", Plane::Panel),
-            ("ed-0-params-filter", Plane::Well),
-            ("ed-0-main-scroll", Plane::Stage),
-        ],
-    ),
-    (
         "Script",
+        false,
         &[
             ("ed-0-scr-0-compile", Plane::Panel),
             ("ed-0-scr-0-src", Plane::Well),
@@ -320,25 +311,72 @@ fn all_views_obey_eight_plane_ladder_and_unified_mixer_face() {
         );
 
         let mut edit = Window::new(size, part_on(PartTab::Editor));
-        for (n, (page, planes)) in PAGES.into_iter().enumerate() {
+        for (n, (page, has_tree, planes)) in PAGES.into_iter().enumerate() {
             let tab = format!("ed-0-tabs:{n}");
             edit.click(&tab);
+            if page == "Map" {
+                // Select zone 0 explicitly (Map collapses its sample bed when no zone is selected).
+                edit.click("ed-0-tree-zone-0-0");
+            }
             edit.assert_planes(page, &[bar]);
-            edit.assert_corners(
-                page,
-                &[
-                    (&tab, Plane::Control),
-                    ("ed-0-tree-add-macro", Plane::Sidebar),
-                    ("ed-0-tree-filter", Plane::Well),
-                ],
-            );
+            if has_tree {
+                edit.assert_corners(
+                    page,
+                    &[
+                        (&tab, Plane::Control),
+                        ("ed-0-tree-add-grp", Plane::Sidebar),
+                        ("ed-0-tree-filter", Plane::Well),
+                    ],
+                );
+            } else {
+                edit.assert_corners(page, &[(&tab, Plane::Control)]);
+            }
             edit.assert_corners(page, planes);
+            if page == "Mod" {
+                // Selecting a macro chip opens the embedded macro precision & binding editor inside Mod.
+                edit.click("ed-0-mod-chip-macro-0");
+                for id in [
+                    "ed-0-mod-macro-val-0",
+                    "ed-0-macro-bind-tgt",
+                    "ed-0-macro-bind-min",
+                    "ed-0-macro-bind-max",
+                    "ed-0-macro-bind-add",
+                ] {
+                    let r = edit.rect(id);
+                    assert!(
+                        r.w > 0.0 && r.h > 0.0,
+                        "ModMacro {size:?}: `{id}` must render with non-zero bounds, got {r:?}"
+                    );
+                }
+                edit.assert_planes("ModMacro", &[bar]);
+                edit.assert_corners(
+                    "ModMacro",
+                    &[
+                        ("ed-0-mod-chip-macro-0", Plane::Control),
+                        ("ed-0-mod-macro-curve-0", Plane::Well),
+                        ("ed-0-mod-macro-val-0", Plane::Well),
+                        ("ed-0-mod-macro-add", Plane::Panel),
+                    ],
+                );
+            }
         }
+        // Direct MixInspector (`EditorPillar::Processing`) entry also obeys the eight-plane ladder.
+        edit.app.view.editor_selection.pillar = EditorPillar::Processing;
+        edit.settle();
+        edit.assert_planes("MixInspector", &[bar]);
+        edit.assert_corners(
+            "MixInspector",
+            &[
+                ("ed-0-fxc-bus-add", Plane::Panel),
+                ("ed-0-fxc-rack-plot-0", Plane::Well),
+            ],
+        );
 
         let mut mixer = Window::new(size, console());
-        let band = mixer.rect("part-0-band");
-        let rack = (band.x + band.w * 0.25, band.y + band.h + CONTROL * 3.0);
-        mixer.assert_planes("Mixer", &[bar, ("rack", rack, Plane::Stage)]);
+        let last = mixer.rect("mix-0-bus-3-strip");
+        let master = mixer.rect("mix-master");
+        let stage = ((last.x + last.w + master.x) * 0.5, last.y + last.h * 0.5);
+        mixer.assert_planes("Mixer", &[bar, ("mixer stage", stage, Plane::Stage)]);
         // The face left of each fader, at half its height.
         let faces = STRIPS.map(|id| {
             let name = id.trim_end_matches("-strip");
@@ -365,13 +403,13 @@ fn all_views_obey_eight_plane_ladder_and_unified_mixer_face() {
     }
 }
 
-/// Every rail of the views: its page, one of its values, and its canvas.
-const RAILS: [(usize, &str, &str); 5] = [
-    (0, "ed-0-sf-grpfx-0-s-0-p-1", "ed-0-sf-grpfx-0-s-0-plot"),
-    (0, "ed-0-sf-env-0-a", "ed-0-sf-env-curve-0"),
-    (0, "ed-0-sf-lfo-0-0-rate", "ed-0-sf-lfo-0-0-curve"),
-    (2, "ed-0-fxc-rack-s-0-p-0", "ed-0-fxc-rack-plot-0"),
-    (3, "ed-0-mod-lfo-0-freq", "ed-0-mod-lfo-0-curve"),
+/// Every rail of the 4-tool Edit views: its tab index (`1 = Sound`, `2 = Mod`), one of its values,
+/// and its canvas.
+const RAILS: [(usize, &str, &str); 4] = [
+    (1, "ed-0-sf-grpfx-0-s-0-p-1", "ed-0-sf-grpfx-0-s-0-plot"),
+    (1, "ed-0-sf-env-0-a", "ed-0-sf-env-curve-0"),
+    (1, "ed-0-sf-lfo-0-0-rate", "ed-0-sf-lfo-0-0-curve"),
+    (2, "ed-0-mod-lfo-0-freq", "ed-0-mod-lfo-0-curve"),
 ];
 
 #[test]
@@ -412,5 +450,9 @@ fn rails_preserve_canvas_width_and_tree_group_names_stay_legible() {
             edit.click(&format!("ed-0-tabs:{page}"));
             wider(&edit, value, canvas);
         }
+        // MixInspector (`EditorPillar::Processing`) FX rail beside its response plot.
+        edit.app.view.editor_selection.pillar = EditorPillar::Processing;
+        edit.settle();
+        wider(&edit, "ed-0-fxc-rack-s-0-p-0", "ed-0-fxc-rack-plot-0");
     }
 }

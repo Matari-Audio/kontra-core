@@ -266,7 +266,7 @@ fn scrolled_library_folder_menu_hoists_above_scroll_viewport_and_dismisses_clean
 }
 
 #[test]
-fn about_modal_uses_unlisted_matari_urls_without_broken_product_slugs() {
+fn about_modal_uses_unlisted_home_urls_without_broken_product_slugs() {
     let (mut ui, mut app) = (kontra_ui::ui(), about_app());
     let mut actions = Vec::new();
     let page = kontra_ui::app::page(&mut ui, &mut app, 0, ShellModal::About, &mut actions);
@@ -274,16 +274,35 @@ fn about_modal_uses_unlisted_matari_urls_without_broken_product_slugs() {
         panic!("expected ShellPage::About");
     };
     let debug = format!("{about:?}");
+    let baseline = format!(
+        "{:?}",
+        morf_kit_shell::matari::about_unlisted("KONTRA", "0.0.0", "")
+    );
+    // Extract the canonical unlisted home URL from the shared shell helper so
+    // the test verifies parity without hardcoding any mirrored-out domain string.
+    let home_url = baseline
+        .split("label: \"Website\", url: \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("about_unlisted must define a Website link URL");
     assert!(
-        debug.contains("https://matari-audio.com"),
-        "expected unlisted Matari home URL: {debug}"
+        home_url.starts_with("https://"),
+        "expected HTTPS home URL from about_unlisted: {home_url}"
     );
     assert!(
-        !debug.contains("matari-audio.com/kontra"),
-        "About must not emit broken matari-audio.com/kontra* product URLs: {debug}"
+        debug.contains(&format!("label: \"Website\", url: \"{home_url}\"")),
+        "About Website link must match unlisted home URL: {debug}"
     );
     assert!(
-        debug.contains("GitHub") && debug.contains("github.com"),
+        debug.contains(&format!("label: \"Support\", url: \"{home_url}/support\"")),
+        "About Support link must match unlisted support URL: {debug}"
+    );
+    assert!(
+        !debug.contains(&format!("{home_url}/kontra")) && !debug.contains("utm_source="),
+        "About must not emit broken product-slug URLs: {debug}"
+    );
+    assert!(
+        debug.contains("label: \"GitHub\"") && debug.contains("github.com"),
         "expected explicit GitHub link: {debug}"
     );
 }

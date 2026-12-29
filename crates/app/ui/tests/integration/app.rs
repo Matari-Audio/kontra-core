@@ -3317,7 +3317,7 @@ fn masthead_has_single_top_separator_without_doubled_rule() {
     // Top bar (<= 44px) plus single 1px loading_bar lane — no extra doubled separator gap.
     let seam_gap = rack.1 - (head.1 + head.3);
     assert!(
-        seam_gap >= 0.0 && seam_gap <= 14.0,
+        (0.0..=14.0).contains(&seam_gap),
         "unexpected gap between masthead and stage: head={head:?} rack={rack:?} gap={seam_gap}"
     );
 }
