@@ -1,7 +1,8 @@
 [vendor]
 name = "Matari Audio"
+# Keep the original host namespace and AU code for saved sessions.
 id = "audio.matari"
-url = "https://github.com/Matari-Audio"
+url = "https://github.com/Matari-Audio/kontra-core"
 au_manufacturer = "Mtri"
 
 [[plugin]]
@@ -9,6 +10,8 @@ name = "KONTRA Core"
 bundle_id = "kontra-core"
 crate = "kontra-plugin"
 category = "instrument"
+clap_manual_url = "https://github.com/Matari-Audio/kontra-core#readme"
+clap_support_url = "https://github.com/Matari-Audio/kontra-core/issues"
 fourcc = "KntC"
 vst3_subcategory = "Sampler"
 
