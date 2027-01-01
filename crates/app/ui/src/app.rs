@@ -73,6 +73,15 @@ pub struct Build {
     pub changelog: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub status: String,
+    pub checking: bool,
+    pub available: bool,
+    /// Only signed plug-in builds support unattended installation.
+    pub automatic: Option<bool>,
+}
+
 /// Everything the editor shows; `view` is editor-owned state.
 #[derive(Debug, Default)]
 pub struct App {
@@ -105,6 +114,7 @@ pub struct App {
     pub next_channel: bool,
     pub own_output: bool,
     pub build: Build,
+    pub updates: Option<UpdateInfo>,
     pub folders: Vec<LibraryFolder>,
     pub scan: Option<ScanProgress>,
     pub scan_summary: Option<ScanSummary>,
@@ -1075,6 +1085,9 @@ pub enum Action {
     ScanMachine,
     CancelScan,
     Scale(u32),
+    CheckUpdates,
+    DownloadUpdate,
+    AutomaticUpdates(bool),
     CopyDiagnostics,
     /// Saves the full sanitized compatibility report directly into KONTRA's log
     /// folder as `kontra-report-<timestamp>.txt` off the UI thread.

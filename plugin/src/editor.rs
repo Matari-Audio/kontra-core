@@ -2597,6 +2597,7 @@ impl Pages for Dialog {
 pub(crate) struct KontraView {
     p: Arc<KontraParams>,
     ctx: PluginContext,
+    updates: Option<Arc<moose::core::updates::UpdateChecker>>,
     // Faces, pictures and view state the last window left.
     kept: Kept,
     look: SavedView,
@@ -2691,6 +2692,11 @@ impl KontraView {
         Self {
             p: Arc::clone(params),
             ctx,
+            updates: moose::diagnostics::current_session().and_then(|session| {
+                let (id, version) = session.plugin_identity();
+                let checker = moose::core::updates::checker(&id, &version);
+                checker.is_enabled().then_some(checker)
+            }),
             kept,
             look: SavedView::default(),
             waiting: Vec::new(),
@@ -2808,9 +2814,39 @@ impl KontraView {
             app.shell.close();
         }
         let open = self.surfaces.active().is_open();
+        if self.surfaces.active() == ShellModal::Settings
+            && let Some(checker) = &self.updates
+        {
+            self.surfaces
+                .set_content_revision(ShellModal::Settings, u64::from(checker.revision()));
+        }
         {
             let mut dialog = self.surfaces.pages();
             app::mirror(&mut dialog.app, app);
+            if open {
+                dialog.app.updates = self.updates.as_ref().map(|checker| {
+                    use moose::core::updates::UpdateStatus;
+                    let state = checker.status();
+                    let checking = matches!(state, UpdateStatus::Checking);
+                    let available = matches!(state, UpdateStatus::Available(_));
+                    let status = match state {
+                        UpdateStatus::Idle => format!("{} {}", crate::NAME, crate::BUILD.version),
+                        UpdateStatus::Checking => "Checking for releases".into(),
+                        UpdateStatus::Current => "Up to date".into(),
+                        UpdateStatus::Available(r) => format!("Version {} available", r.version),
+                        UpdateStatus::Installed(r) => {
+                            format!("Version {} installed. Restart your host.", r.version)
+                        }
+                        UpdateStatus::Failed => "Update check failed".into(),
+                    };
+                    app::UpdateInfo {
+                        status,
+                        checking,
+                        available,
+                        automatic: checker.has_installer().then(|| checker.is_automatic()),
+                    }
+                });
+            }
             dialog.parts = app.parts.len();
             dialog.open = open;
             if !open {
@@ -3189,6 +3225,29 @@ impl morf::host::View for KontraView {
                 }
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
+                Action::CheckUpdates => {
+                    if let Some(checker) = &self.updates {
+                        let weak = Arc::downgrade(&p);
+                        checker.check_now(move || {
+                            if let Some(p) = weak.upgrade() {
+                                p.shared.wake_editor();
+                            }
+                        });
+                    }
+                }
+                Action::DownloadUpdate => {
+                    if let Some(checker) = &self.updates
+                        && let moose::core::updates::UpdateStatus::Available(release) =
+                            checker.status()
+                    {
+                        moose_morf::kit::open_url(&release.url);
+                    }
+                }
+                Action::AutomaticUpdates(on) => {
+                    if let Some(checker) = &self.updates {
+                        checker.set_automatic(on);
+                    }
+                }
                 Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(
                     app,
                     p.shared.diagnostic_host.get(),
@@ -3764,6 +3823,17 @@ impl<E: Editor> Drop for KontraEditor<E> {
 }
 
 pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::PluginEditor {
+    // Cargo invoked with --manifest-path from another workspace can miss our
+    // local config. Never let one edition offer the other edition's binaries.
+    let personal_feed = option_env!("MOOSE_DEFAULT_UPDATE_ENDPOINT")
+        == Some("https://derpcatmusic.github.io/KONTRA/updates/latest.json");
+    let personal_identity = option_env!("MOOSE_UPDATE_NAMESPACE") == Some("DerpcatMusic/KONTRA");
+    if personal_feed != cfg!(feature = "compat")
+        || personal_identity != cfg!(feature = "compat")
+        || crate::single::active().is_some()
+    {
+        moose::core::updates::disable_for_store_build();
+    }
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
