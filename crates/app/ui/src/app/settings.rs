@@ -548,7 +548,12 @@ fn activity_items(app: &App) -> Vec<ActivityItem> {
             ActivityItem {
                 timestamp: format!("#{:>2}", idx + 1),
                 severity,
-                message: line.lines().next().unwrap_or_default().to_owned(),
+                message: app
+                    .report_line(line)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
             }
         })
         .collect()
@@ -579,6 +584,8 @@ pub fn mirror(dst: &mut App, src: &App) {
     if dst.report != src.report {
         dst.report.clone_from(&src.report);
     }
+    dst.report_repeats.clone_from(&src.report_repeats);
+    dst.report_omitted = src.report_omitted;
     if dst.report_latent != src.report_latent {
         dst.report_latent.clone_from(&src.report_latent);
     }

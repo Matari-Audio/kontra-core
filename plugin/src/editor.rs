@@ -523,6 +523,7 @@ pub struct Snapshot {
     scan_summary: Option<app::ScanSummary>,
     /// What the last scan could not read, for the report.
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     snapshot_folder: (String, Option<bool>),
     /// [`kontra_library::Prefs::next_channel`] and `own_output`.
     new_parts: (bool, bool),
@@ -533,6 +534,8 @@ pub struct Snapshot {
     stats: Stats,
     readout: Readout,
     report: Arc<Vec<String>>,
+    report_repeats: Arc<std::collections::BTreeMap<String, u32>>,
+    report_omitted: u64,
     report_notice: Option<String>,
     playback: app::PlaybackHealth,
     /// A file a part's script asks the player to pick, by the part's row.
@@ -572,6 +575,7 @@ pub(crate) struct BrowserExtract {
     folders: Vec<app::LibraryFolder>,
     scan_summary: Option<app::ScanSummary>,
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     new_parts: (bool, bool),
     snapshot_folder: (String, Option<bool>),
     scan: Option<app::ScanProgress>,
@@ -654,6 +658,7 @@ impl BrowserExtract {
             folders,
             scan_summary,
             scan_issues,
+            scan_issues_omitted: browser.catalog.issues.len().saturating_sub(SCAN_ISSUES),
             new_parts,
             snapshot_folder,
             scan,
@@ -950,6 +955,7 @@ impl Snapshot {
             self.folders = browser.folders;
             self.scan_summary = browser.scan_summary;
             self.scan_issues = browser.scan_issues;
+            self.scan_issues_omitted = browser.scan_issues_omitted;
             self.new_parts = browser.new_parts;
             self.snapshot_folder = browser.snapshot_folder;
         }
@@ -1031,11 +1037,24 @@ impl Snapshot {
                 {
                     self.report_notice = Some(message);
                 } else {
+                    // A notice that keeps coming must not push out the others.
+                    if let Some(at) = list.iter().position(|old| *old == message) {
+                        list.remove(at);
+                        let again = Arc::make_mut(&mut self.report_repeats)
+                            .entry(message.clone())
+                            .or_default();
+                        *again = again.saturating_add(1);
+                    }
                     list.push(message);
                 }
             }
             let over = list.len().saturating_sub(REPORT);
-            list.drain(..over);
+            self.report_omitted += over as u64;
+            for old in list.drain(..over) {
+                if self.report_repeats.contains_key(&old) {
+                    Arc::make_mut(&mut self.report_repeats).remove(&old);
+                }
+            }
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
         }
         reported
@@ -1213,6 +1232,7 @@ impl Snapshot {
             app.folders.clone_from(&self.folders);
             app.scan_summary.clone_from(&self.scan_summary);
             app.scan_issues.clone_from(&self.scan_issues);
+            app.scan_issues_omitted = self.scan_issues_omitted;
             app.snapshot_folder.clone_from(&self.snapshot_folder);
             (app.next_channel, app.own_output) = self.new_parts;
             shown.browser = self.libraries.0;
@@ -1500,6 +1520,8 @@ impl Snapshot {
         app.playback = self.playback;
         app.report_notice.clone_from(&self.report_notice);
         app.rack_notice_count = self.report.len();
+        app.report_repeats.clone_from(&self.report_repeats);
+        app.report_omitted = self.report_omitted;
         app.report.clear();
         app.report.extend(self.report.iter().cloned());
         app.report.extend(
@@ -3796,7 +3818,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
 }
 
 /// Directory where KONTRA writes and exports diagnostic logs.
-fn log_dir() -> Option<PathBuf> {
+pub(crate) fn log_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
         .or_else(dirs::cache_dir)
         .map(|base| base.join("kontra-v3").join("logs"))
@@ -4747,6 +4769,27 @@ mod tests {
         assert!(dev_txt.contains("ignored group.midi_channel"));
     }
 
+    /// A notice that repeats every tick used to push load failures out of the log.
+    #[test]
+    fn a_repeating_notice_is_counted_and_evicts_nothing() {
+        let mut snap = Snapshot::default();
+        snap.report(vec!["Broken.nki: invalid chunk".into()]);
+        for _ in 0..500 {
+            snap.report(vec!["block silenced".into()]);
+        }
+        let mut app = App::default();
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("Broken.nki: invalid chunk"), "{txt}");
+        assert!(txt.contains("block silenced (×500)"), "{txt}");
+        assert!(!txt.contains("older entries dropped"), "{txt}");
+
+        snap.report((0..205).map(|n| format!("notice {n}")).collect());
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("7 older entries dropped"), "{txt}");
+    }
+
     /// The exported report says how each library folder scanned, with its
     /// hint, and what could not be read.
     #[test]
@@ -4768,6 +4811,7 @@ mod tests {
                 },
             ],
             scan_issues: vec!["/mnt/hdd/Kontakt: Permission denied (os error 13)".into()],
+            scan_issues_omitted: 69,
             ..App::default()
         };
         let txt = format_diagnostics_report(&app, None, None);
@@ -4776,7 +4820,7 @@ mod tests {
         assert!(txt.contains("flatpak override --user --filesystem=<path>/Kontakt x"));
         assert!(txt.contains("Folder 2: 2 libraries found"), "{txt}");
         assert!(!txt.contains("/home/u/Libs"), "{txt}");
-        assert!(txt.contains("Could not read (1):"));
+        assert!(txt.contains("Could not read (70):"));
         let none = format_diagnostics_report(&App::default(), None, None);
         assert!(none.contains("No library folder: none added and none found."));
     }
