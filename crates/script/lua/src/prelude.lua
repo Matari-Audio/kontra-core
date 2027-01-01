@@ -333,8 +333,10 @@ __mark_page_dirty = mark_page_dirty
 -- including echoes in changed. A write by another coroutine still counts.
 local function wrote(w, v)
 	local was = rawget(w, "__value")
-	rawset(w, "__value", v)
 	if was ~= v then
+		local position = rawget(w, "__position_indicator")
+		if position then position(v) end
+		rawset(w, "__value", v)
 		mark_dirty(w, false)
 	end
 	local co = coroutine.running()
@@ -838,7 +840,9 @@ end
 -- left the last selected (shape 20 over the saved 1, and its LFO preset over
 -- the program's), where every factory preset UVI saved keeps the first.
 __restore_errors = {}
+local building_ui = true
 function __restore()
+	building_ui = false
 	if __ui_built then
 		__ui_built()
 	end
@@ -1203,6 +1207,12 @@ end
 local function noop() end
 local function fields_of(e)
 	return getmetatable(e).__newindex
+end
+
+-- A script can redirect a keygroup after load. Only its original binding
+-- represents the imported stack of sibling oscillators.
+function _rt.last_group(fields)
+	return fields.group == fields.group_first and fields.group_last or fields.group
 end
 
 -- A layer's play law, `line` its `{voice group, glide scope, own note
@@ -1805,7 +1815,9 @@ function Element.setParameter(self, name, value)
 					if _rt.kg_impl[name] then
 						forwarded = true
 						if runtime_connected() then
-							__runtime_kg_param(fields.group, code, n)
+							for group = fields.group, _rt.last_group(fields) do
+								__runtime_kg_param(group, code, n)
+							end
 						end
 					end
 				end
@@ -2215,13 +2227,21 @@ function Element.loadMapping(self, path, done)
 	return task
 end
 
+local function purge_groups(fields, mode)
+	if type(fields.group) ~= "number" then return false end
+	for group = fields.group, _rt.last_group(fields) do
+		host_call("PurgeGroup", group, mode)
+	end
+	return true
+end
+
 local function set_element_purged(self, purged)
 	local fields = fields_of(self)
 	fields.purged = purged
-	local parent = fields.parent
-	local g = fields.group or (parent and fields_of(parent).group)
-	if type(g) == "number" then
-		host_call("PurgeGroup", g, purged and 0 or 1)
+	local mode = purged and 0 or 1
+	if not purge_groups(fields, mode) and fields.parent then
+		local group = fields_of(fields.parent).group
+		if type(group) == "number" then host_call("PurgeGroup", group, mode) end
 	end
 end
 
@@ -2249,12 +2269,7 @@ local function update_zone_purge(self, zones, purge)
 				host_call("PurgeGroup", zg, mode)
 				dispatched_per_zone = true
 			elseif fields.keygroups and fields.keygroups[idx] then
-				local kg = fields.keygroups[idx]
-				local kgg = fields_of(kg).group
-				if type(kgg) == "number" then
-					host_call("PurgeGroup", kgg, mode)
-					dispatched_per_zone = true
-				end
+				dispatched_per_zone = purge_groups(fields_of(fields.keygroups[idx]), mode) or dispatched_per_zone
 			end
 		end
 	end
@@ -2713,6 +2728,8 @@ function element(node, default_kind)
 	local fields = {
 		params = params,
 		group = node.group or false,
+		group_first = node.group_last and node.group,
+		group_last = node.group_last,
 		bus = node.bus or false,
 		dry = node.dry or false,
 		name = params.Name,
@@ -2817,9 +2834,12 @@ local function push_group(lp, kg)
 	local kp = kg.params
 	local silent = lp.Mute or lp.Bypass or kp.Bypass or kp.Mute
 	local db = tree.db + decibels(kp.Gain or 1)
-	host_call("GroupVolume", kg.group, silent and -200000 or math.floor(db * 1000))
 	local pan = math.max(-1, math.min(1, tree.pan + (lp.Pan or 0) + (kp.Pan or 0)))
-	host_call("GroupPan", kg.group, math.floor(pan * 1000))
+	local gain, balance = silent and -200000 or math.floor(db * 1000), math.floor(pan * 1000)
+	for group = kg.group, _rt.last_group(fields_of(kg)) do
+		host_call("GroupVolume", group, gain)
+		host_call("GroupPan", group, balance)
+	end
 end
 
 -- Pushes every group's level when a callback can reach the host.
@@ -2882,7 +2902,9 @@ local function set_level(self, name, value)
 			if code ~= nil then
 				local n = to_param_number(value)
 				if n ~= nil then
-					__runtime_kg_param(f.group, code, n)
+					for group = f.group, _rt.last_group(f) do
+						__runtime_kg_param(group, code, n)
+					end
 				end
 			end
 		end
@@ -2951,15 +2973,12 @@ local function layer_groups(layer)
 	group_scratch = nil
 	for _, kg in ipairs(l and l.keygroups or EMPTY) do
 		local meta = getmetatable(kg)
-		local group
-		if meta and meta.__index == element_index and type(meta.__newindex) == "table" then
-			group = meta.__newindex.group
-			if group == nil then group = kg.group end
-		else
-			group = kg.group
-		end
-		if group then
-			groups[#groups + 1] = group
+		local fields = meta and meta.__index == element_index and type(meta.__newindex) == "table" and meta.__newindex
+		local first = fields and fields.group or kg.group
+		if first then
+			for group = first, (fields and _rt.last_group(fields)) or first do
+				groups[#groups + 1] = group
+			end
 		end
 	end
 	return groups
@@ -4805,9 +4824,7 @@ local function walk_purge(el, purged)
 		return
 	end
 	local fields = fields_of(el)
-	if type(fields.group) == "number" then
-		host_call("PurgeGroup", fields.group, purged and 0 or 1)
-	end
+	purge_groups(fields, purged and 0 or 1)
 	for _, key in raw_ipairs(containers) do
 		for _, child in raw_ipairs(container_list(fields, key)) do
 			walk_purge(child, purged)

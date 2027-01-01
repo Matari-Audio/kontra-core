@@ -856,7 +856,7 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
         params = {}, db = 0, pan = 0,
         layers = {
             { params = { Name = "L1" }, keygroups = { { params = { Name = "K1" }, group = 0 } } },
-            { params = { Name = "L2" }, keygroups = { { params = { Name = "K2" }, group = 1 } } },
+            { params = { Name = "L2" }, keygroups = { { params = { Name = "K2" }, group = 1, group_last = 2 } } },
         },
     }"#;
     let modules = vec![
@@ -864,6 +864,13 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
         ("__scope.lua".to_owned(), "return { layer = 2 }".to_owned()),
     ];
     let source = r#"
+        function onInit()
+            local kg = Program.layers[2].keygroups[1]
+            kg:setParameter("Mute", true)
+            purge(kg)
+            kg:unpurgeZones()
+            Program.layers[2]:purgeZones({1})
+        end
         function onNote(e)
             playNote(60, 100)
             postEvent({ type = Event.NoteOn, note = 62, velocity = 90 })
@@ -875,11 +882,30 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
     let mut m = compiled.machine();
     let mut host = MockHost::new();
 
+    let init = m.start(Callbacks::INIT, 0).unwrap();
+    run_to_done(&mut m, init, &mut host);
+    assert_eq!(
+        host.actions(Action::PurgeGroup),
+        [[1, 0], [2, 0], [1, 1], [2, 1], [1, 0], [2, 0]]
+    );
+    for group in [1, 2] {
+        assert!(
+            host.actions(Action::GroupVolume)
+                .contains(&&[group, -200000][..])
+        );
+    }
     let co = m.start(Callbacks::NOTE, 1).expect("note");
     run_to_done(&mut m, co, &mut host);
     assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
 
     let group_sets = host.actions(Action::SetEventParArr);
+    assert_eq!(
+        group_sets
+            .iter()
+            .filter(|args| *args == &[99, 10, 1, 2])
+            .count(),
+        2
+    );
     let allow_group1_count = group_sets
         .iter()
         .filter(|args| *args == &[99, 10, 1, 1])

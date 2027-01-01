@@ -57,7 +57,12 @@ impl std::fmt::Display for AudioScriptTimeout {
 
 impl std::error::Error for AudioScriptTimeout {}
 
-const PRELUDE: &str = include_str!("prelude.lua");
+const PRELUDE: &str = concat!(
+    include_str!("prelude.lua"),
+    "\n",
+    include_str!("painter.lua"),
+    include_str!("surface.lua"),
+);
 /// The UI widget classes beyond the generic widget (`widgets.lua`).
 const WIDGETS: &str = include_str!("widgets.lua");
 /// Luau heap per script while it loads; after, three times what the load
@@ -1166,8 +1171,9 @@ fn state(
     let builtin_snapshot = snapshot_fastcall_builtins(&globals);
     load_with_live_globals(&lua, PRELUDE, "prelude", true)?.call::<()>(())?;
     load_with_live_globals(&lua, WIDGETS, "widgets", true)?.call::<()>(())?;
+    let finish_ui = globals.get::<Function>("__restore")?;
     load_with_live_globals(&lua, source, "script", true)?.call::<()>(())?;
-    globals.get::<Function>("__restore")?.call::<()>(())?;
+    finish_ui.call::<()>(())?;
     // If a script monkey-patched any Luau fastcall builtin (as opposed to
     // adding new helpers like `table.contains`), disable `safeenv` so runtime
     // calls always honor the override instead of taking Luau's fastcall path.
