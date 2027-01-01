@@ -175,8 +175,14 @@ impl PartView {
 
     /// Applies incremental patches from `prev_rev` to `self.revision` directly
     /// onto `tree`, resolving layout only on changed widgets (0 full-tree
-    /// clones and 0 full-tree resolves on single-slider drags).
-    fn update_tree(&self, tree: &mut Interface, prev_rev: u64) -> TreeUpdate {
+    /// clones and 0 full-tree resolves on single-slider drags). `touched` names
+    /// the widgets changed by an update that is not structural.
+    fn update_tree(
+        &self,
+        tree: &mut Interface,
+        prev_rev: u64,
+        touched: &mut Vec<usize>,
+    ) -> TreeUpdate {
         if prev_rev == self.revision {
             return TreeUpdate {
                 changed: false,
@@ -234,7 +240,8 @@ impl PartView {
             if !full && expected == self.revision {
                 changed.sort_unstable();
                 changed.dedup();
-                layout::resolve(tree, changed);
+                layout::resolve(tree, changed.iter().copied());
+                *touched = changed;
                 if !structural {
                     structural = before.iter().any(|(idx, prev_w)| {
                         tree.widgets
@@ -307,7 +314,12 @@ impl PartView {
 }
 
 fn widgets_structurally_same(a: &kontra_ui_model::Widget, b: &kontra_ui_model::Widget) -> bool {
+    // A picture-only label paints behind its neighbours (`draw_order`).
+    let wordless = |w: &kontra_ui_model::Widget| {
+        !w.hide.background && w.text.is_empty() && w.value_text.is_none()
+    };
     a.hidden == b.hidden
+        && (!matches!(a.kind, kontra_ui_model::Kind::Label) || wordless(a) == wordless(b))
         && a.enabled == b.enabled
         && a.intercepts_mouse == b.intercepts_mouse
         && a.parent == b.parent
@@ -1308,9 +1320,12 @@ impl Snapshot {
                 Some(old) if prev.is_some_and(|s| s.0 == p.generation) => {
                     let prev_rev = prev.map_or(0, |s| s.1);
                     old.face.take().map(|mut f| {
-                        let update = p.update_tree(&mut f.tree, prev_rev);
-                        if update.changed {
-                            f.note_tree_change(update.structural);
+                        let mut touched = Vec::new();
+                        let update = p.update_tree(&mut f.tree, prev_rev, &mut touched);
+                        if update.structural {
+                            f.note_tree_change(true);
+                        } else if update.changed {
+                            f.gesture.note_widgets_changed(touched);
                         }
                         f
                     })
@@ -1335,7 +1350,7 @@ impl Snapshot {
                 let held_edits = mine.held(p.slot, p.generation);
                 if !held_edits.is_empty() {
                     input::apply(&mut f.tree, &held_edits);
-                    f.note_tree_change(false);
+                    f.gesture.note_edits(&held_edits);
                 }
             }
             let own = |f: fn(&Part) -> f64, theirs: f64| match &old {
@@ -5808,7 +5823,7 @@ mod tests {
                     "incremental patches up to window limit must not clone base Interface"
                 );
             }
-            let upd = pv.update_tree(&mut live_tree, step);
+            let upd = pv.update_tree(&mut live_tree, step, &mut Vec::new());
             assert_eq!(
                 upd,
                 TreeUpdate {
@@ -5851,7 +5866,7 @@ mod tests {
             widgets: WidgetPatch::InPlace(vec![(0, shown_panel)]),
         }));
         pv.revision = 72;
-        let upd = pv.update_tree(&mut live_tree, 71);
+        let upd = pv.update_tree(&mut live_tree, 71, &mut Vec::new());
         assert_eq!(
             upd,
             TreeUpdate {
@@ -5905,13 +5920,27 @@ mod tests {
         }));
         pv_grid.revision = 2;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 1),
+            pv_grid.update_tree(&mut grid_resolved, 1, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: false
             },
             "post-resolve comparison must not flag grid/auto-sized value edits as structural"
         );
+
+        // A picture-only label paints behind its neighbours; words lift it.
+        let mut label = kontra_ui_model::Widget::new(
+            "label",
+            kontra_ui_model::PageRef(0),
+            kontra_ui_model::Rect::new(0, 0, 9, 9),
+            kontra_ui_model::Kind::Label,
+        );
+        let wordless = label.clone();
+        label.text = "a".into();
+        assert!(!widgets_structurally_same(&wordless, &label));
+        let named = label.clone();
+        label.text = "b".into();
+        assert!(widgets_structurally_same(&named, &label));
 
         // Flipping `enabled` or `intercepts_mouse` must classify as structural.
         let mut disabled = grid_widget.clone();
@@ -5928,7 +5957,7 @@ mod tests {
         }));
         pv_grid.revision = 3;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 2),
+            pv_grid.update_tree(&mut grid_resolved, 2, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true
@@ -5949,7 +5978,7 @@ mod tests {
         }));
         pv_grid.revision = 4;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 3),
+            pv_grid.update_tree(&mut grid_resolved, 3, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true
