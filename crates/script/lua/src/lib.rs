@@ -1977,6 +1977,10 @@ impl Machine for LuaMachine {
         self.with_reads(None, |r| r.widget(n))
     }
 
+    fn widget_saved_value(&self, n: u32) -> Option<f64> {
+        self.with_reads(None, |r| r.widget_saved_value(n))
+    }
+
     fn widget_cells(&self, n: u32, out: &mut [f64]) -> bool {
         self.with_reads(false, |r| r.cells(n, out))
     }
@@ -3499,8 +3503,13 @@ mod tests {
         assert_eq!(finish!(m, co, &mut log), Step::Done);
         let co = m.control_mod(0, 0.0, 0.25, 0).expect("route");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
+        assert_eq!(m.widget(0).unwrap().value, 0.5);
+        let _ = probe::take();
+        assert_eq!(m.widget_saved_value(0), Some(0.25));
+        assert_eq!(probe::take().allocs, 0);
         let co = m.control(1, 1.0, 0).expect("set");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
+        assert_eq!(m.widget_saved_value(0), Some(0.5));
         let co = m.control_mod(0, 0.0, 0.0, 0).expect("rest");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
         let co = m.control(2, 1.0, 0).expect("check");

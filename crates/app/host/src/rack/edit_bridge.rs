@@ -5120,7 +5120,12 @@ impl Rack {
                 .enumerate()
                 .any(|(i, (a, b))| i != idx && !a.executable.ptr_eq(&b.executable));
         bindings.install(p, reinstall);
-        let plan = Arc::new(plan);
+        let mut plan = Arc::new(plan);
+        if !reinstall {
+            // A previously inert slot can now compile. Refresh its diagnostic
+            // even when the VM layout permits an in-place swap.
+            p.rebind_knob_mods(&mut plan);
+        }
         p.plan = Some(Arc::clone(&plan));
         if reinstall {
             self.reinstall_part_plan(part, plan);

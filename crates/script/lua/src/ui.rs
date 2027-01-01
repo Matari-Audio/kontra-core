@@ -430,6 +430,9 @@ macro_rules! lua_keys {
 
 lua_keys! {
     value: "__value",
+    route_base: "__route_base",
+    routed_at: "__routed_at",
+    writes: "__writes",
     visible: "__visible",
     enabled: "__enabled",
     text: "__text",
@@ -504,6 +507,19 @@ impl Reads {
             .as_ref()
             .and_then(number)
             .map_or(0, |r| r.max(0.) as u64)
+    }
+
+    /// Match __control_mod's ownership rule. A later explicit write sets
+    /// the new base even when the displayed value stays the same.
+    pub(crate) fn widget_saved_value(&self, n: u32) -> Option<f64> {
+        let w = self.table(n)?;
+        let num = |k: &LuaString| w.raw_get::<Value>(k).ok().as_ref().and_then(number);
+        if let Some(base) = num(&self.route_base)
+            && num(&self.routed_at) == Some(num(&self.writes).unwrap_or(0.))
+        {
+            return Some(base);
+        }
+        Some(num(&self.value).unwrap_or(0.))
     }
 
     /// Widget `n` (from 0) as it stands.
